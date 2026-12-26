@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-semgrep = ["semgrep>=1.100"]
+semgrep = ["semgrep>=1.190"]
 ollama = ["langchain-ollama>=0.3"]
 bedrock = ["langchain-aws>=0.2"]
 dev = ["pytest>=8", "ruff>=0.6", "cyclonedx-python-lib[json-validation]>=9"]
@@ -29,7 +29,7 @@ packages = ["src/pqc_agents"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q --import-mode=importlib"
+addopts = "-q -rs --import-mode=importlib"
 
 [tool.ruff]
 line-length = 110

@@ -8,12 +8,13 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    container: python:3.13-trixie # OpenSSL 3.5, needed for real X25519MLKEM768 handshakes
     timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
       - uses: actions/setup-go@v5
         with:
           go-version-file: gateway/go.mod
@@ -32,4 +33,5 @@ jobs:
         run: |
           pip install -e '.[dev,semgrep]'
           ruff check .
-          pytest
+          pytest | tee pytest.txt
+          ! grep -q SKIPPED pytest.txt
