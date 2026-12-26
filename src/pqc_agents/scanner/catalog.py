@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from ..models import Risk
 
 HYBRID = "X25519MLKEM768"
+HYBRID_JDK = "JDK 27, or 25 with update 25.0.5 or newer"
 
 
 @dataclass(frozen=True)
@@ -22,8 +23,8 @@ class Rule:
 
 READABLE = "Nothing is encrypted, so anyone on the network path can read and change this traffic today."
 _RECORDED = (
-    "The key exchange is classical (RSA, DH or elliptic curve). Someone can record the traffic today and decrypt it "
-    "once a large quantum computer exists."
+    "Without a hybrid group the key exchange is classical (RSA, DH or elliptic curve). Someone can record that "
+    "traffic today and decrypt it once a large quantum computer exists."
 )
 
 RULES: dict[str, Rule] = {
@@ -35,10 +36,10 @@ RULES: dict[str, Rule] = {
         f"Bind the service to 127.0.0.1 and put a TLS 1.3 gateway in front that only accepts {HYBRID}.",
     ),
     "http-classical-tls": Rule(
-        "HTTPS endpoint without post-quantum key exchange",
+        "HTTPS endpoint without confirmed post-quantum key exchange",
         Risk.HARVEST_NOW,
         _RECORDED,
-        f"Run on JDK 27 or newer, or put a TLS 1.3 gateway with {HYBRID} in front.",
+        f"Run on {HYBRID_JDK}, or put a TLS 1.3 gateway with {HYBRID} in front.",
     ),
     "http-classical-fallback": Rule(
         "HTTPS endpoint still accepts classical clients",
@@ -61,10 +62,10 @@ RULES: dict[str, Rule] = {
         "Publish the port on 127.0.0.1 only, or give the broker an SSL listener.",
     ),
     "kafka-classical-tls": Rule(
-        "Kafka TLS listener without post-quantum key exchange",
+        "Kafka TLS listener without confirmed post-quantum key exchange",
         Risk.HARVEST_NOW,
         _RECORDED + " Kafka uses the TLS of the JDK it runs on; which JDK the image has was not checked.",
-        "Run broker and clients on JDK 27 or newer with TLS 1.3.",
+        f"Run broker and clients on {HYBRID_JDK}, with TLS 1.3.",
     ),
     "postgres-plaintext": Rule(
         "PostgreSQL port without TLS",
@@ -99,10 +100,10 @@ RULES: dict[str, Rule] = {
         "Set spring.kafka.security.protocol=SSL (or SASL_SSL) once the broker has a TLS listener.",
     ),
     "kafka-client-classical-tls": Rule(
-        "Kafka client TLS without post-quantum key exchange",
+        "Kafka client TLS without confirmed post-quantum key exchange",
         Risk.HARVEST_NOW,
         _RECORDED,
-        "Run the client and the broker on JDK 27 or newer with TLS 1.3.",
+        f"Run the client and the broker on {HYBRID_JDK}, with TLS 1.3.",
     ),
     "postgres-client-plaintext": Rule(
         "Database connection without enforced TLS",
@@ -111,18 +112,25 @@ RULES: dict[str, Rule] = {
         "Turn on TLS in the database and add sslmode=verify-full to the URL.",
     ),
     "postgres-client-classical-tls": Rule(
-        "Database TLS without post-quantum key exchange",
+        "Database TLS without confirmed post-quantum key exchange",
         Risk.HARVEST_NOW,
         _RECORDED,
-        "Run the service on JDK 27 or newer and the database on OpenSSL 3.5 or newer.",
+        f"Run the service on {HYBRID_JDK}, and the database on OpenSSL 3.5 or newer.",
     ),
     # Settings
     "jdk-no-hybrid-tls": Rule(
         "Java version has no post-quantum TLS",
         Risk.HARVEST_NOW,
-        f"The TLS in JDK 26 and older can't negotiate {HYBRID}; JDK 27 does it by default (JEP 527). Every TLS "
-        "connection made with this JDK's own TLS uses a classical key exchange.",
-        "Move to JDK 27 or newer, or terminate TLS in a gateway that supports the hybrid group.",
+        f"As far as known, this version's own TLS can't negotiate {HYBRID}. JDK 27 and update 25.0.5 do it by default "
+        "(JEP 527). Every connection made with this JDK's own TLS uses a classical key exchange.",
+        f"Move to {HYBRID_JDK}, or terminate TLS in a gateway that supports the hybrid group.",
+    ),
+    "jdk-hybrid-depends-on-update": Rule(
+        "Java 25 has post-quantum TLS only from update 25.0.5",
+        Risk.HARVEST_NOW,
+        f"Update 25.0.5 (October 2026) turned on {HYBRID} by default; older updates of 25 don't have it. This file "
+        "names no update, so it can be either.",
+        "Check with java -version that the server runs 25.0.5 or newer, and write the full version in the image tag.",
     ),
     "tls-legacy-protocol": Rule(
         "Outdated TLS version allowed",

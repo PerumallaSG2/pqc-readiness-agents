@@ -6,8 +6,9 @@ import re
 from dataclasses import dataclass
 
 from ..models import Risk
+from .tls_wire import POST_QUANTUM_GROUPS
 
-HYBRID_GROUPS = ("X25519MLKEM768", "SECP256R1MLKEM768", "SECP384R1MLKEM1024")
+HYBRID_GROUPS = {name.upper() for name in POST_QUANTUM_GROUPS.values()}
 LEGACY_TLS = ("SSL", "SSLV2", "SSLV3", "TLSV1", "TLSV1.0", "TLSV1.1")
 
 
@@ -19,6 +20,7 @@ class Algorithm:
 
 
 def is_hybrid_group(name: str) -> bool:
+    """Also true for the pure ML-KEM groups, which are post-quantum without a classical half."""
     return name.strip().upper() in HYBRID_GROUPS
 
 

@@ -71,7 +71,8 @@ class TlsState(StrEnum):
     FALLBACK = "fallback"  # hybrid works, but a classical-only client is still accepted
     CLASSICAL = "classical"  # TLS, but no post-quantum key exchange
     PLAINTEXT = "plaintext"
-    DOWN = "down"
+    UNKNOWN = "unknown"  # the port is open, but the answers don't prove any of the above
+    DOWN = "down"  # nothing accepts connections there
 
 
 class ProbeResult(Model):

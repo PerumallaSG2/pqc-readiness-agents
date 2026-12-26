@@ -36,10 +36,8 @@ def of_spring(tree: Tree, service: Service, prefix: str = "server.ssl") -> TlsCo
     protocols = enabled_protocols(service, prefix)
     if protocols and "TLSV1.3" not in names(protocols):
         return TlsConfig(TlsState.CLASSICAL, "TLS 1.3 is not among the enabled protocols.", evidence)
-    # JDK 27 prefers the hybrid group, but its default list still holds the classical ones.
-    return TlsConfig(
-        TlsState.FALLBACK, f"JDK {service.java.version} still accepts classical groups.", evidence
-    )
+    # A JDK with JEP 527 prefers the hybrid group, but its default list still holds the classical ones.
+    return TlsConfig(TlsState.FALLBACK, f"JDK {service.java} still accepts classical groups.", evidence)
 
 
 def enabled_protocols(service: Service, prefix: str = "server.ssl") -> Setting | None:
@@ -63,4 +61,7 @@ def legacy(protocols: list[str]) -> list[str]:
 def java_reason(service: Service) -> str:
     if service.java is None:
         return "The Java version was not found, so hybrid support can't be assumed."
-    return f"The service uses Java {service.java.version} ({service.java.file}), which has no hybrid TLS."
+    uses = f"The service uses Java {service.java} ({service.java.file})"
+    if service.java.hybrid_tls is None:
+        return f"{uses}, which has hybrid TLS only from update 25.0.5; the file doesn't name the update."
+    return f"{uses}, which has no hybrid TLS as far as known."

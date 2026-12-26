@@ -13,7 +13,7 @@ from pqc_agents.scanner.severity import peer_exposure, severity
 PROPERTIES = "svc/src/main/resources/application.properties"
 
 
-def pom(java: int) -> str:
+def pom(java: int | str) -> str:
     return f"<project><properties><java.version>{java}</java.version></properties></project>"
 
 
@@ -153,6 +153,45 @@ def test_java_version_of_the_image_beats_the_build_file(scanned):
     )
     found = {f.endpoint_id: f.rule for f in report.findings if f.endpoint_id}
     assert found == {"a:1": "http-classical-fallback", "b:2": "http-classical-tls"}
+
+
+@pytest.mark.parametrize(
+    ("file", "text", "rule"),
+    [
+        ("Dockerfile", "FROM eclipse-temurin:25.0.5_8-jre", None),
+        ("Dockerfile", "FROM amazoncorretto:25.0.10-alpine", None),
+        ("Dockerfile", "FROM eclipse-temurin:27-jre", None),
+        ("Dockerfile", "FROM eclipse-temurin:25.0.4_7-jre", "jdk-no-hybrid-tls"),
+        ("Dockerfile", "FROM eclipse-temurin:25-jre", "jdk-hybrid-depends-on-update"),
+        ("Dockerfile", "FROM eclipse-temurin:26.0.2_9-jre", "jdk-no-hybrid-tls"),
+        ("Dockerfile", "FROM eclipse-temurin:21-jre", "jdk-no-hybrid-tls"),
+        ("pom.xml", "<java.version>25</java.version>", "jdk-hybrid-depends-on-update"),
+        ("pom.xml", "<java.version>25.0.5</java.version>", None),
+        ("pom.xml", "<java.version>24</java.version>", "jdk-no-hybrid-tls"),
+        ("pom.xml", "<maven.compiler.source>1.8</maven.compiler.source>", "jdk-no-hybrid-tls"),
+        ("build.gradle", "languageVersion = JavaLanguageVersion.of(25)", "jdk-hybrid-depends-on-update"),
+    ],
+)
+def test_which_java_has_hybrid_tls(scanned, file, text, rule):
+    findings = scanned({file: text}).findings
+    assert [f.rule for f in findings] == ([rule] if rule else [])
+    if rule:
+        depends = rule == "jdk-hybrid-depends-on-update"
+        assert findings[0].severity is (Severity.LOW if depends else Severity.MEDIUM)
+        assert "25.0.5" in findings[0].why
+
+
+@pytest.mark.parametrize(
+    ("version", "rule", "reason"),
+    [
+        ("25.0.5", "http-classical-fallback", "JDK 25.0.5 still accepts"),
+        ("25", "http-classical-tls", "only from update 25.0.5"),
+        ("26", "http-classical-tls", "no hybrid TLS as far as known"),
+    ],
+)
+def test_spring_tls_on_java_25_and_26(scanned, one, version, rule, reason):
+    report = scanned({"svc/pom.xml": pom(version), PROPERTIES: "server.port=8443\nserver.ssl.bundle=web"})
+    assert reason in one(report, rule).why
 
 
 def test_nginx(scanned, one, rules):

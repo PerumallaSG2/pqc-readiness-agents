@@ -75,15 +75,20 @@ def _java_versions(tree: Tree, versions: list[runtime.JavaVersion]) -> list[Find
     for java in versions:
         if java.hybrid_tls:
             continue
-        detail = (
-            ""
-            if java.is_image
-            else "This is the version the code is built for; the server may run a newer one."
-        )
+        depends = java.hybrid_tls is None
         finding = build.from_rule(
-            "jdk-no-hybrid-tls", Exposure.UNKNOWN, [tree.evidence(java.file, java.line)], java.file, java.version,
-            title=f"Java {java.version} in {java.file}", detail=detail, algorithm=f"JDK {java.version} TLS",
-        )  # fmt: skip
+            "jdk-hybrid-depends-on-update" if depends else "jdk-no-hybrid-tls",
+            Exposure.LOCAL if depends else Exposure.UNKNOWN,  # a question to check is rated low
+            [tree.evidence(java.file, java.line)],
+            java.file,
+            java.version,
+            title=f"Java {java} in {java.file}",
+            detail=""
+            if java.is_image
+            else "This is the version the code is built for; the server may run a newer one.",
+            algorithm=f"JDK {java} TLS",
+            local_note="",
+        )
         found.setdefault(finding.id, finding)
     return list(found.values())
 

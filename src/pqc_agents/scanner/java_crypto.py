@@ -264,7 +264,7 @@ def _tls_text(algorithm: Algorithm, why: str, fix: str) -> tuple[str, str]:
         )
     if algorithm.family == "tls":
         return (
-            "Listed for the inventory. Whether the key exchange is hybrid depends on the JDK (27 or newer).",
+            "Listed for the inventory. Whether the key exchange is hybrid depends on the JDK (27, or 25.0.5 and newer).",
             "Nothing to do in this line.",
         )
     return why, fix

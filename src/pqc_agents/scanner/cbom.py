@@ -28,6 +28,7 @@ _LEVELS = {
     "ML-DSA-44": 2, "ML-DSA-65": 3, "ML-DSA-87": 5,
     "SHA-256": 2, "SHA3-256": 2, "SHA-384": 4, "SHA3-384": 4,
     "X25519MLKEM768": 3, "SECP256R1MLKEM768": 3, "SECP384R1MLKEM1024": 5,
+    "SECP256R1MLKEM512": 1, "MLKEM512X25519": 1, "CURVESM2MLKEM768": 3, "MLKEM512": 1, "MLKEM768": 3, "MLKEM1024": 5,
 }  # fmt: skip
 _TLS_RULES = {
     "http-classical-tls": TlsState.CLASSICAL,
@@ -36,6 +37,7 @@ _TLS_RULES = {
     "kafka-classical-tls": TlsState.CLASSICAL,
     "postgres-classical-tls": TlsState.CLASSICAL,
 }
+_NOT_SEEN = (TlsState.DOWN, TlsState.UNKNOWN)  # the probe found nothing out, so the files have the last word
 _SCHEMES = {
     Protocol.HTTP: "http",
     Protocol.KAFKA: "kafka",
@@ -130,7 +132,7 @@ def _slug(text: str) -> str:
 
 def _add(assets: _Assets, finding: Finding) -> None:
     rule, name = finding.rule, finding.algorithm
-    if not name or rule in _TLS_RULES or rule == "jdk-no-hybrid-tls":
+    if not name or rule in _TLS_RULES or rule.startswith("jdk-"):
         return  # endpoints are added with their service; a Java version is not a crypto asset
     if rule.startswith("java-"):
         _, family, use = rule.split("-", 2)
@@ -223,7 +225,7 @@ def _services(report: ScanReport, assets: _Assets, probes: dict[str, ProbeResult
     for endpoint in report.endpoints:
         finding, probe = by_endpoint.get(endpoint.id), probes.get(endpoint.id)
         # What the server really did beats what the files promise.
-        if probe and probe.state is not TlsState.DOWN:
+        if probe and probe.state not in _NOT_SEEN:
             state, source = probe.state, "live probe"
         elif finding:
             state, source = _TLS_RULES.get(finding.rule, TlsState.PLAINTEXT), "configuration"
@@ -259,7 +261,7 @@ def _services(report: ScanReport, assets: _Assets, probes: dict[str, ProbeResult
 def _endpoint_tls(
     assets: _Assets, endpoint_id: str, state: TlsState, finding: Finding | None, probe: ProbeResult | None
 ) -> str:
-    seen = probe if probe and probe.state is not TlsState.DOWN else None
+    seen = probe if probe and probe.state not in _NOT_SEEN else None
     version = (seen.tls_version or "").removeprefix("TLSv") if seen else ""
     if not version and state is not TlsState.CLASSICAL:
         version = "1.3"  # hybrid groups exist only there

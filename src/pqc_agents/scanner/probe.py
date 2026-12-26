@@ -17,9 +17,31 @@ from collections.abc import Callable
 
 from ..models import ProbeResult, TlsState
 from . import der
-from .tls_wire import CLASSICAL_GROUPS, HYBRID_GROUPS, TLS12, TLS13, Kind, Reply, client_hello, read_reply
+from .tls_wire import (
+    CLASSICAL_GROUPS,
+    CURVES,
+    POST_QUANTUM_GROUPS,
+    TLS10,
+    TLS11,
+    TLS12,
+    TLS13,
+    Kind,
+    Reply,
+    client_hello,
+    read_reply,
+)
 
-_ALL_GROUPS = (*HYBRID_GROUPS, *CLASSICAL_GROUPS)
+_ALL_GROUPS = (*POST_QUANTUM_GROUPS, *CLASSICAL_GROUPS)
+# What clients without post-quantum support can send. Every one of these must be refused before a server counts as
+# protected. TLS 1.2 is asked twice: a server with its own DH numbers may refuse a client that lists the standard
+# ones (RFC 7919, section 4) and still accept one that doesn't.
+_CLASSICAL_OFFERS = (
+    (tuple(CLASSICAL_GROUPS), TLS13),
+    (tuple(CLASSICAL_GROUPS), TLS12),
+    (tuple(CURVES), TLS12),
+    (tuple(CURVES), TLS11),
+    (tuple(CURVES), TLS10),
+)
 _HTTP_GET = b"GET / HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n"
 _POSTGRES_SSL_REQUEST = struct.pack(">II", 8, 80877103)
 _KAFKA_API_VERSIONS = struct.pack(">IHHIh", 10, 18, 0, 0x50514321, -1)
@@ -28,7 +50,7 @@ _TOTAL_FACTOR = 4
 
 
 def probe(endpoint_id: str, host: str, port: int, timeout: float = 3.0) -> ProbeResult:
-    """Never raises. A server that can't be judged is reported as DOWN, with the reason in `detail`."""
+    """Never raises. DOWN means nothing accepts connections; UNKNOWN means the answers prove nothing."""
 
     def result(state: TlsState, detail: str = "", **values: str | None) -> ProbeResult:
         return ProbeResult(
@@ -38,7 +60,7 @@ def probe(endpoint_id: str, host: str, port: int, timeout: float = 3.0) -> Probe
     try:
         return _Prober(host, port, timeout).run(result)
     except Exception as error:  # noqa: BLE001 - a monitor must survive any answer a server can give
-        return result(TlsState.DOWN, f"probe failed: {type(error).__name__}: {error}")
+        return result(TlsState.UNKNOWN, f"probe failed: {type(error).__name__}: {error}")
 
 
 class _Prober:
@@ -49,63 +71,85 @@ class _Prober:
 
     def run(self, result: Callable[..., ProbeResult]) -> ProbeResult:
         first = self._offer(_ALL_GROUPS)
+        if first.kind in (Kind.NOT_TLS, Kind.CLOSED, Kind.SILENT):
+            if plain := self._plaintext_protocol(first):
+                return result(TlsState.PLAINTEXT, plain)
+            if self.postgres:
+                first = self._offer(_ALL_GROUPS)
+            elif first.kind is Kind.NOT_TLS:
+                return result(
+                    TlsState.UNKNOWN, "the port is open, but the answer is not TLS or a known protocol"
+                )
         if first.kind is Kind.UNREACHABLE:
             return result(TlsState.DOWN, first.detail)
         if first.kind in (Kind.NOT_TLS, Kind.CLOSED, Kind.SILENT):
-            plain = self._plaintext_protocol(first)
-            if plain:
-                return result(TlsState.PLAINTEXT, plain)
-            if not self.postgres:
-                return result(
-                    TlsState.DOWN, f"port is open, but nothing recognisable answered ({first.detail})"
-                )
-            first = self._offer(_ALL_GROUPS)
-
-        classical13 = self._offer(tuple(CLASSICAL_GROUPS))
-        classical12 = self._offer(tuple(CLASSICAL_GROUPS), TLS12)
-        classical = next((r for r in (classical13, classical12) if r.kind is Kind.ACCEPTED), None)
-
-        if first.kind is not Kind.ACCEPTED:
-            if classical is None:
-                return result(TlsState.DOWN, f"it speaks TLS but refused every offer ({first.detail})")
             return result(
-                TlsState.CLASSICAL,
-                f"no TLS 1.3 key exchange with a hybrid group on offer ({first.detail})",
-                tls_version=classical.version,
-                group=classical.group,
-                classical_group=classical.group,
-                certificate_algorithm=self._certificate()[0],
+                TlsState.UNKNOWN, f"the port is open, but nothing recognisable answered ({first.detail})"
             )
 
-        # "Refused" must be seen, not assumed: a server that stopped answering has refused nothing.
-        lost = next(
-            (r for r in (classical13, classical12) if r.kind in (Kind.UNREACHABLE, Kind.SILENT)), None
-        )
-        hybrid = first.group in HYBRID_GROUPS.values()
-        if hybrid and classical is None and lost:
-            return result(TlsState.DOWN, f"it stopped answering during the check ({lost.detail})")
+        accepted, unclear = self._classical_offers()
+        if first.kind is Kind.ACCEPTED and first.group in POST_QUANTUM_GROUPS.values():
+            return self._judge_post_quantum(result, first, accepted, unclear)
+        return self._judge_classical(result, first, accepted)
 
+    def _classical_offers(self) -> tuple[Reply | None, Reply | None]:
+        """The first classical offer that was accepted, and the first one without a clear answer."""
+        unclear = None
+        for groups, version in _CLASSICAL_OFFERS:
+            reply = self._offer(groups, version, key_shares=True)
+            if reply.kind is Kind.ACCEPTED:
+                return reply, None
+            if reply.kind is not Kind.REFUSED:
+                unclear = unclear or reply
+        return None, unclear
+
+    def _judge_post_quantum(
+        self, result: Callable[..., ProbeResult], first: Reply, accepted: Reply | None, unclear: Reply | None
+    ) -> ProbeResult:
+        """The server picked a post-quantum group. The question left is what it does with classical clients."""
         certificate, problem = self._certificate()
-        if not hybrid:
-            state, detail = (
-                TlsState.CLASSICAL,
-                "the server picked a classical group although a hybrid one was offered",
+        note = f"; {problem}" if problem else ""
+        seen = {"tls_version": first.version, "group": first.group, "certificate_algorithm": certificate}
+        if accepted:
+            detail = f"classical-only clients are still accepted with {accepted.version}"
+            return result(TlsState.FALLBACK, detail + note, classical_group=accepted.group, **seen)
+
+        # Asked last: a server that broke down halfway refuses everybody, and that is not protection.
+        again = self._offer(_ALL_GROUPS)
+        if again.kind is Kind.UNREACHABLE:
+            return result(
+                TlsState.DOWN, f"it stopped accepting connections during the check ({again.detail})"
             )
-            if self._offer(tuple(HYBRID_GROUPS)).kind is Kind.ACCEPTED:
-                detail += "; it supports a hybrid group but doesn't prefer it"
-        elif classical:
-            state, detail = (
-                TlsState.FALLBACK,
-                f"classical-only clients are still accepted with {classical.version}",
+        if again.kind is not Kind.ACCEPTED or again.group not in POST_QUANTUM_GROUPS.values():
+            return result(
+                TlsState.UNKNOWN, f"the post-quantum handshake worked only once ({again.detail})", **seen
             )
+        if unclear:
+            detail = f"a classical-only client got no clear refusal ({unclear.detail})"
+            return result(TlsState.UNKNOWN, detail + note, **seen)
+        return result(TlsState.PROTECTED, "every classical-only offer was refused" + note, **seen)
+
+    def _judge_classical(
+        self, result: Callable[..., ProbeResult], first: Reply, accepted: Reply | None
+    ) -> ProbeResult:
+        """The server picked a classical group, or accepted nothing in the first offer."""
+        if first.kind is Kind.ACCEPTED:
+            chosen = first
+            detail = "the server picked a classical group although a post-quantum one was offered"
+            if self._offer(tuple(POST_QUANTUM_GROUPS)).kind is Kind.ACCEPTED:
+                detail += "; it supports a post-quantum group but doesn't prefer it"
+        elif accepted:
+            chosen = accepted
+            detail = f"no TLS 1.3 key exchange with a post-quantum group on offer ({first.detail})"
         else:
-            state, detail = TlsState.PROTECTED, f"classical-only clients are refused ({classical13.detail})"
+            return result(TlsState.UNKNOWN, f"it speaks TLS but accepted no offer ({first.detail})")
+        certificate, problem = self._certificate()
         return result(
-            state,
+            TlsState.CLASSICAL,
             f"{detail}; {problem}" if problem else detail,
-            tls_version=first.version,
-            group=first.group,
-            classical_group=classical.group if classical else None,
+            tls_version=chosen.version,
+            group=chosen.group,
+            classical_group=(accepted or chosen).group,
             certificate_algorithm=certificate,
         )
 
@@ -118,24 +162,23 @@ class _Prober:
         return left
 
     def _connect(self) -> socket.socket:
-        connection = socket.create_connection((self.host, self.port), timeout=self._left())
+        return socket.create_connection((self.host, self.port), timeout=self._left())
+
+    def _start_postgres_tls(self, connection: socket.socket) -> None:
         if self.postgres:
-            try:
-                connection.sendall(_POSTGRES_SSL_REQUEST)
-                if connection.recv(1) != b"S":
-                    raise ConnectionError("PostgreSQL refused TLS")
-            except OSError:
-                connection.close()
-                raise
-        return connection
+            connection.sendall(_POSTGRES_SSL_REQUEST)
+            if connection.recv(1) != b"S":
+                raise ConnectionError("PostgreSQL did not offer TLS")
 
     def _exchange(self, message: bytes) -> Reply:
+        if time.monotonic() >= self.deadline:
+            return Reply(Kind.SILENT, detail="time for the whole probe is up")
         try:
             connection = self._connect()
         except OSError as error:
             return Reply(Kind.UNREACHABLE, detail=str(error) or type(error).__name__)
         with connection:
-            until = time.monotonic() + self._left()
+            until = min(time.monotonic() + self.timeout, self.deadline)
 
             def receive(size: int) -> bytes:
                 # One deadline for the whole answer, so a server that drips bytes can't hold the probe.
@@ -146,13 +189,22 @@ class _Prober:
                 return connection.recv(size)
 
             try:
+                self._start_postgres_tls(connection)
                 connection.sendall(message)
+            except TimeoutError:
+                return Reply(Kind.SILENT, detail="no answer in time")
             except OSError as error:
-                return Reply(Kind.CLOSED, detail=type(error).__name__)
+                return Reply(Kind.CLOSED, detail=str(error) or type(error).__name__)
             return read_reply(receive)
 
-    def _offer(self, groups: tuple[int, ...], version: int = TLS13) -> Reply:
-        return self._exchange(client_hello(groups, version, self._server_name()))
+    def _offer(self, groups: tuple[int, ...], version: int = TLS13, key_shares: bool = False) -> Reply:
+        """Asks once more when the answer is neither yes nor a clear no, so one lost packet decides nothing."""
+        reply = Reply(Kind.SILENT)
+        for _ in range(2):
+            reply = self._exchange(client_hello(groups, version, self._server_name(), key_shares))
+            if reply.kind in (Kind.ACCEPTED, Kind.REFUSED, Kind.NOT_TLS):
+                break
+        return reply
 
     def _server_name(self) -> str | None:
         """TLS sends names only, never IP addresses."""
@@ -168,7 +220,9 @@ class _Prober:
         """Says which plain protocol answers, or None. Sets self.postgres when PostgreSQL offers TLS."""
         if first.data.startswith(b"HTTP/"):
             return "the server answered the TLS hello with plain HTTP"
-        if self._exchange(_HTTP_GET).data.startswith(b"HTTP/"):
+        answer = self._exchange(_HTTP_GET).data
+        # A web server's TLS port can answer plain HTTP too, with a page that says to use HTTPS.
+        if answer.startswith(b"HTTP/") and b"https" not in answer.lower():
             return "the server answers plain HTTP"
         answer = self._raw(_POSTGRES_SSL_REQUEST, 1)
         if answer == b"N":
@@ -180,7 +234,7 @@ class _Prober:
         answer = self._raw(_KAFKA_API_VERSIONS, 8)
         if answer[4:8] == _KAFKA_API_VERSIONS[8:12]:
             return "Kafka without TLS"
-        return "the server answered the TLS hello with something that isn't TLS" if first.data else None
+        return None
 
     def _raw(self, message: bytes, size: int) -> bytes:
         answer = b""
@@ -200,6 +254,10 @@ class _Prober:
 
     # ---- Certificate ----
 
+    def _wrap(self, context: ssl.SSLContext, connection: socket.socket) -> ssl.SSLSocket:
+        self._start_postgres_tls(connection)
+        return context.wrap_socket(connection, server_hostname=self._server_name())
+
     def _certificate(self) -> tuple[str | None, str]:
         """Algorithm of the server certificate, or None and the reason.
 
@@ -215,7 +273,7 @@ class _Prober:
         try:
             with (
                 self._connect() as connection,
-                context.wrap_socket(connection, server_hostname=self._server_name()) as secure,
+                self._wrap(context, connection) as secure,
             ):
                 data = secure.getpeercert(binary_form=True)
             return (der.certificate_key(data), "") if data else (None, "the server sent no certificate")
