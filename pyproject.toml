@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pqc-readiness-agents"
+version = "0.1.0"
+description = "Agents that find quantum-vulnerable cryptography in a service, fix it with approval, document the change and keep checking it"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "pydantic>=2.8",
+  "pyyaml>=6",
+  "langgraph>=1.0",
+  "langgraph-checkpoint-sqlite>=2",
+]
+
+[project.optional-dependencies]
+semgrep = ["semgrep>=1.100"]
+ollama = ["langchain-ollama>=0.3"]
+bedrock = ["langchain-aws>=0.2"]
+dev = ["pytest>=8", "ruff>=0.6", "cyclonedx-python-lib[json-validation]>=9"]
+
+[project.scripts]
+pqc-agents = "pqc_agents.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pqc_agents"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --import-mode=importlib"
+
+[tool.ruff]
+line-length = 110
