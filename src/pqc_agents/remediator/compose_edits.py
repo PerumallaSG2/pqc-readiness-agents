@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import yaml
 
-from .textedit import Edit, replace_line, split_lines
+from .textedit import Edit, replace_line, replace_span, split_lines
 
 COMPOSE_FILE = re.compile(r"(^|/)(docker-)?compose([.-][\w.-]+)?\.ya?ml$")
 _VARIABLE = re.compile(r"\$\{\w+:?-([^}]*)\}")  # ${KAFKA_PORT:-9095}
@@ -42,20 +42,20 @@ def published_ports(text: str) -> list[PublishedPort]:
 
 def loopback(text: str, port: PublishedPort) -> Edit | None:
     """None means: not safe to do automatically."""
-    lines = split_lines(text)
-    start = port.node.start_mark
     if isinstance(port.node, yaml.MappingNode):
         published = next((k for k, _ in port.node.value if k.value == "published"), None)
         if port.node.flow_style or published is None or _child(port.node, "host_ip") is not None:
             return None
         number = published.start_mark.line
-        line = lines[number].rstrip("\r\n")
+        line = split_lines(text)[number].rstrip("\r\n")
         edit = replace_line(text, number, f"{line}\n{' ' * published.start_mark.column}host_ip: 127.0.0.1")
     else:
-        line = lines[start.line].rstrip("\r\n")
-        at = start.column + (port.node.style in ('"', "'"))
-        rest = re.sub(r"^(0\.0\.0\.0|\[::\]):", "", line[at:])
-        edit = replace_line(text, start.line, f"{line[:at]}127.0.0.1:{rest}")
+        # Only this entry: a list such as ["8081:8080", "8091:8080"] has several on one line.
+        start, end = port.node.start_mark.index, port.node.end_mark.index
+        old = text[start:end]
+        quote = port.node.style or ""
+        value = re.sub(r"^(0\.0\.0\.0|\[::\]):", "", old.removeprefix(quote))
+        edit = replace_span(text, start, end, f"{quote}127.0.0.1:{value}")
     return edit if edit and _is_loopback(text.replace(edit.before, edit.after), port) else None
 
 

@@ -9,9 +9,6 @@ import yaml
 
 from .textedit import Edit, replace_line, split_lines
 
-CONFIG_FILE = re.compile(r"(^|/)application[\w.-]*\.(properties|ya?ml)$")
-NAMES = ("application.properties", "application.yml", "application.yaml")
-
 
 def loopback(text: str, path: str, management: bool = False) -> Edit | None:
     """None means: not safe to do automatically."""

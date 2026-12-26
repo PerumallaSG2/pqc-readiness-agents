@@ -9,7 +9,6 @@ from pathlib import Path
 from ..models import (
     Action,
     ActionKind,
-    Endpoint,
     Exposure,
     Finding,
     Plan,
@@ -17,22 +16,39 @@ from ..models import (
     Risk,
     ScanReport,
 )
-from . import compose_edits, ids, listeners, manual, nginx_edits, ports, spring_edits
+from ..scanner.files import Tree
+from . import (
+    compose_edits,
+    gateway_files,
+    ids,
+    internal_paths,
+    listeners,
+    manual,
+    nginx_edits,
+    ports,
+    spring_module,
+)
+from .internal_paths import InternalPaths
 from .listeners import Listener
+from .spring_module import SpringModule
 from .textedit import Edit, read_text
 
-GATEWAY_FILE = "pqc/gateway.json"
 # Admin tools often have no login at all. A gateway would publish them to the network, only encrypted.
 _ADMIN_TOOLS = re.compile(
     r"kafka-ui|kafdrop|akhq|adminer|pgadmin|phpmyadmin|mongo-express|redis-commander|redisinsight|portainer"
 )
-_NOT_FOR_OUTSIDERS = re.compile(r"((?:/[^/{}*]+)*?/(?:internal|actuator))(?:/|$)", re.IGNORECASE)
 
 
 def plan(report: ScanReport) -> Plan:
     root = Path(report.target)
     open_findings = [f for f in report.findings if f.risk is not Risk.OK]
     found = listeners.find(report, root)
+    tree = Tree(root)
+    modules = {item.id: spring_module.find(root, tree, item.endpoint) for item in found}
+    paths = {item.id: _internal(item, modules[item.id]) for item in found}
+
+    def loopback(item: Listener, why: str | None) -> Action | None:
+        return _loopback(root, item, modules[item.id], why)
 
     nginx, done = _nginx(root, open_findings)
     actions: list[Action] = []
@@ -48,14 +64,14 @@ def plan(report: ScanReport) -> Plan:
             pass  # only reachable on the same machine, for example behind the gateway
         elif item.endpoint.protocol is not Protocol.HTTP:
             by_hand += item.about_listener
-            if item.endpoint.exposure is Exposure.PUBLIC and (edit := _loopback(root, item, None)):
+            if item.endpoint.exposure is Exposure.PUBLIC and (edit := loopback(item, None)):
                 actions.append(edit)
         elif item.endpoint.exposure is not Exposure.PUBLIC:
             by_hand += item.about_listener
         elif nginx and item.published and "nginx" in item.published[1].image:
             pass  # the nginx edit fixes it at the source
-        elif (why := _stays_private(item)) is not None:
-            if edit := _loopback(root, item, why):
+        elif (why := _stays_private(item, paths[item.id])) is not None:
+            if edit := loopback(item, why):
                 actions.append(edit)
             else:
                 by_hand += item.about_listener
@@ -66,17 +82,36 @@ def plan(report: ScanReport) -> Plan:
     chosen = ports.assign({i: item.endpoint.port for i, item in behind_gateway.items()}, known_ports)
     units: list[Action] = []
     for endpoint_id, item in behind_gateway.items():
-        edit = _loopback(root, item, None)
-        units += [_gateway(item, chosen[endpoint_id], bool(edit)), edit or _close_by_hand(item)]
+        port, internal = chosen[endpoint_id], paths[endpoint_id]
+        if edit := loopback(item, None):
+            units += [_gateway(item, port, internal, edit), edit]
+        else:
+            units.append(_by_hand(item, port, internal))
 
     listed = {f.id for item in found for f in item.findings}
     by_hand += [f for f in open_findings if f.id not in listed]
     by_hand = [f for f in by_hand if f.id not in done]
     everything = [*units, *actions, *nginx, *manual.actions(by_hand)]
-    return Plan(target=report.target, actions=list({a.id: a for a in everything}.values()))
+    return Plan(target=report.target, actions=_merge_same(everything))
 
 
-def _stays_private(item: Listener) -> str | None:
+def _merge_same(actions: list[Action]) -> list[Action]:
+    """One edit can close several ports. It is listed once, with the findings of all of them."""
+    merged: dict[str, Action] = {}
+    for action in actions:
+        if first := merged.get(action.id):
+            finding_ids = sorted({*first.finding_ids, *action.finding_ids})
+            merged[action.id] = first.model_copy(update={"finding_ids": finding_ids})
+        else:
+            merged[action.id] = action
+    return list(merged.values())
+
+
+def _internal(item: Listener, module: SpringModule | None) -> InternalPaths:
+    return internal_paths.sort_out(item.endpoint.routes, module.actuator_paths if module else {"/actuator"})
+
+
+def _stays_private(item: Listener, internal: InternalPaths) -> str | None:
     """Why this port should not be published at all, or None when it should get a gateway."""
     image = item.published[1].image if item.published else ""
     if _ADMIN_TOOLS.search(f"{item.endpoint.service} {image}".lower()):
@@ -84,55 +119,73 @@ def _stays_private(item: Listener) -> str | None:
             "This is an admin tool. Behind a public gateway it would be encrypted, but still open to everyone who can "
             "reach it. It only needs to be reachable on this machine (from elsewhere, use an SSH tunnel)."
         )
-    routes = item.endpoint.routes
-    if routes and all(_NOT_FOR_OUTSIDERS.match(_path(r)) for r in routes):
+    if internal.only_internal:
         return "Every route here is internal, so no gateway should publish it. Other machines don't need the port."
     return None
 
 
-def _gateway(item: Listener, port: int, has_edit: bool) -> Action:
-    endpoint = item.endpoint
-    scheme = "https" if item.is_classical and not item.is_plaintext else "http"
-    blocked = sorted({m[1] + "/" for r in endpoint.routes if (m := _NOT_FOR_OUTSIDERS.match(_path(r)))})
-    route = {
-        "endpoint_id": endpoint.id,
+def _route(item: Listener, port: int, internal: InternalPaths) -> dict[str, object]:
+    return {
+        "endpoint_id": item.id,
         "listen": f"0.0.0.0:{port}",
-        "upstream": f"{scheme}://127.0.0.1:{endpoint.port}",
+        "upstream": f"{_scheme(item)}://127.0.0.1:{item.endpoint.port}",
         "allow_classical": False,
-        "block_paths": blocked,
+        "block_paths": internal.blocked,
     }
-    content = json.dumps(route, indent=2)
-    state = "has no encryption" if scheme == "http" else "uses a classical key exchange"
+
+
+def _scheme(item: Listener) -> str:
+    return "https" if item.is_classical and not item.is_plaintext else "http"
+
+
+def _gateway_risk(port: int, internal: InternalPaths) -> str:
     risk = [
         (
-            f"Clients must use https:// on port {port} and support TLS 1.3 with X25519MLKEM768. Java before JDK 27, older "
-            "browsers and OpenSSL before 3.5 are refused."
+            f"Clients must use https:// on port {port} and support TLS 1.3 with X25519MLKEM768. Older browsers, OpenSSL "
+            f"before 3.5 and older Java versions are refused (Java needs {manual.HYBRID_JAVA})."
         )
     ]
-    if blocked:
-        risk.append(f"Requests to {', '.join(blocked)} get 404 at the gateway.")
-    risk.append("The gateway encrypts; it does not check who the caller is.")
-    if has_edit:
+    if internal.blocked:
+        risk.append(f"Requests to {', '.join(internal.blocked)} get 404 at the gateway.")
+    if internal.not_blockable:
         risk.append(
-            "Works only together with the change that moves the service to loopback; both are applied or neither."
+            f"WARNING: these internal routes can't be blocked by a path prefix and will be reachable through the "
+            f"gateway: {', '.join(internal.not_blockable)}. Protect them in the service."
         )
+    if internal.unreadable:
+        risk.append(
+            f"The scan could not read the path of {', '.join(internal.unreadable)}. Check that it is not internal."
+        )
+    risk.append("The gateway encrypts; it does not check who the caller is.")
+    return " ".join(risk)
+
+
+def _gateway(item: Listener, port: int, internal: InternalPaths, edit: Action) -> Action:
+    endpoint = item.endpoint
+    # The edit can be shared with another port, so its endpoint_id is not enough to find it again.
+    content = _route(item, port, internal) | {gateway_files.REQUIRES: [edit.id]}
+    state = "has no encryption" if _scheme(item) == "http" else "uses a classical key exchange"
     return Action(
-        id=ids.make(ActionKind.GATEWAY, endpoint.id, route=route),
+        id=ids.make(ActionKind.GATEWAY, endpoint.id, route=content),
         kind=ActionKind.GATEWAY,
         title=f"Put a quantum-safe TLS gateway in front of {endpoint.id} (port {port})",
         reason=f"{endpoint.id} {state} and other machines can reach it. The gateway accepts only TLS 1.3 with "
         "X25519MLKEM768 and passes requests to the service on this machine.",
         finding_ids=item.finding_ids,
-        path=GATEWAY_FILE,
-        after=content,
+        path=gateway_files.CONFIG,
+        after=json.dumps(content, indent=2),
         endpoint_id=endpoint.id,
-        risk_note=" ".join(risk),
+        risk_note=_gateway_risk(port, internal)
+        + " Works only together with the change that moves the service to loopback; both are applied or neither.",
     )
 
 
-def _loopback(root: Path, item: Listener, why: str | None) -> Action | None:
+def _loopback(root: Path, item: Listener, module: SpringModule | None, why: str | None) -> Action | None:
     """An edit after which only this machine can reach the port."""
-    found = _published_edit(root, item) if item.published else _spring_edit(root, item.endpoint)
+    if item.published:
+        found = _published_edit(root, item)
+    else:
+        found = module.loopback(module.is_management(item.endpoint)) if module else None
     if not found:
         return None
     path, change = found
@@ -172,49 +225,27 @@ def _published_edit(root: Path, item: Listener) -> tuple[str, Edit] | None:
     return (path, change) if change else None
 
 
-def _spring_edit(root: Path, endpoint: Endpoint) -> tuple[str, Edit] | None:
-    management = any(re.search(r"\bmanagement\b", e.snippet) for e in endpoint.evidence)
-    files = [e.file for e in endpoint.evidence]
-    candidates = [f for f in files if spring_edits.CONFIG_FILE.search(f)]
-    # A service on the default port has no server.port line. Its configuration is still next to its code.
-    for module in dict.fromkeys(f.split("/src/main/")[0] for f in files if "/src/main/" in f):
-        candidates += [f"{module}/src/main/resources/{name}" for name in spring_edits.NAMES]
-    for path in dict.fromkeys(candidates):
-        text = read_text(root, path)
-        if text is not None:
-            overridden = any(
-                spring_edits.sets_address(read_text(root, other) or "", other, management)
-                for other in _profile_files(root, path)
-            )
-            change = None if overridden else spring_edits.loopback(text, path, management)
-            return (path, change) if change else None
-    return None
-
-
-def _profile_files(root: Path, path: str) -> list[str]:
-    folder = (root / path).parent
-    return [f"{path.rpartition('/')[0]}/{p.name}".lstrip("/") for p in sorted(folder.glob("application-*"))
-            if spring_edits.CONFIG_FILE.search(p.name)]  # fmt: skip
-
-
-def _close_by_hand(item: Listener) -> Action:
+def _by_hand(item: Listener, port: int, internal: InternalPaths) -> Action:
+    """No gateway is set up here: with the old port still open it would only look like protection."""
     endpoint = item.endpoint
     return Action(
         id=ids.make(ActionKind.MANUAL, "loopback", endpoint=endpoint.id),
         kind=ActionKind.MANUAL,
-        title=f"Close the open port of {endpoint.id} by hand",
-        reason="The place where this port is opened was not found or can't be changed safely. Until it is closed, "
-        "clients can go around the gateway.",
+        title=f"Close the open port of {endpoint.id} and put a gateway in front by hand",
+        reason="The place where this port is opened was not found or can't be changed safely, for example because a "
+        "profile sets its own address. While the port is open, clients can go around a gateway.",
         finding_ids=item.finding_ids,
         endpoint_id=endpoint.id,
-        risk_note="Services on other machines that call this port directly stop working.",
+        risk_note="Services on other machines that call this port directly stop working. "
+        + _gateway_risk(port, internal),
         steps=[
             (
-                f"Make the service listen on 127.0.0.1:{endpoint.port} only (Spring Boot: server.address=127.0.0.1; compose: "
-                f'"127.0.0.1:{endpoint.port}:...").'
+                f"Make the service listen on 127.0.0.1:{endpoint.port} only (Spring Boot: server.address=127.0.0.1 in "
+                f'every profile you use; compose: "127.0.0.1:{endpoint.port}:...").'
             ),
             "If that is not possible, block the port in the firewall for everyone except the gateway.",
             "Check from another machine that the port no longer answers.",
+            f"Then add this route to pqgate's configuration: {json.dumps(_route(item, port, internal))}",
         ],
     )
 
@@ -246,7 +277,3 @@ def _nginx(root: Path, findings: list[Finding]) -> tuple[list[Action], set[str]]
             )
         )
     return actions, done
-
-
-def _path(route: str) -> str:
-    return route.rpartition(" ")[2]

@@ -1,13 +1,26 @@
 import json
 
 import pytest
+import yaml
 
-from pqc_agents.models import ActionKind, Evidence, Exposure, ProbeResult, Protocol, Risk, TlsState
-from pqc_agents.remediator import plan
+from pqc_agents.models import (
+    ActionKind,
+    ActionStatus,
+    Evidence,
+    Exposure,
+    ProbeResult,
+    Protocol,
+    Risk,
+    TlsState,
+)
+from pqc_agents.remediator import apply, plan
 from pqc_agents.remediator.ports import assign
 
 API_CONFIG = "api/src/main/resources/application.properties"
 COMPOSE_FILE = "infra/docker-compose.yml"
+LEDGER_CONFIG = "ledger/src/main/resources/application.yml"
+YAML = "server:\n  port: 8083\n"
+ADDRESS = "server.address=0.0.0.0\n"
 
 
 def of_kind(result, kind):
@@ -31,12 +44,14 @@ def test_the_whole_plan(scan):
         ("manual", None),
         ("manual", None),
     ]
+    edit = next(a for a in result.actions if a.endpoint_id == "api:8081" and a.kind is ActionKind.EDIT_FILE)
     assert routes(result)["api:8081"] == {
         "endpoint_id": "api:8081",
         "listen": "0.0.0.0:8481",
         "upstream": "http://127.0.0.1:8081",
         "allow_classical": False,
         "block_paths": ["/internal/"],
+        "requires_edits": [edit.id],
     }
     assert routes(result)["ledger:8083"]["listen"] == "0.0.0.0:8483"
     for action in result.actions:
@@ -131,14 +146,105 @@ def test_a_profile_that_sets_its_own_address_is_left_to_a_person(make, project):
     api = make.endpoint("api", 8081, API_CONFIG)
     (project / API_CONFIG).with_name("application-prod.yml").write_text("server:\n  address: 0.0.0.0\n")
     kinds = [a.kind for a in plan(make.report(project, [api])).actions]
-    assert kinds == [ActionKind.GATEWAY, ActionKind.MANUAL]
+    assert kinds == [ActionKind.MANUAL]
 
 
 def test_port_that_cannot_be_closed_automatically(make, project):
     api = make.endpoint("node-app", 3000, "server.js")
-    gateway, by_hand = plan(make.report(project, [api])).actions
-    assert gateway.kind is ActionKind.GATEWAY
+    (by_hand,) = plan(make.report(project, [api])).actions  # no gateway that only looks like protection
     assert by_hand.kind is ActionKind.MANUAL and "127.0.0.1:3000" in by_hand.steps[0]
+    assert '"listen": "0.0.0.0:8400"' in by_hand.steps[-1]
+
+
+def test_management_port_has_its_own_address(make, project, tmp_path):
+    (project / LEDGER_CONFIG).write_text(
+        "server:\n  port: 8083\n  address: 0.0.0.0\nmanagement:\n  server:\n    port: 9083\n"
+    )
+    main = make.endpoint("ledger", 8083, LEDGER_CONFIG, 2, routes=["GET /accounts"])
+    management = make.endpoint("ledger-management", 9083, LEDGER_CONFIG, 6, routes=["GET /actuator"])
+    for endpoint in (main, management):
+        endpoint.evidence.append(Evidence(file=LEDGER_CONFIG, line=3, snippet="address: 0.0.0.0"))
+    a_plan = plan(make.report(project, [main, management]))
+    assert [(a.kind.value, a.endpoint_id) for a in a_plan.actions] == [
+        ("gateway", "ledger:8083"),
+        ("edit_file", "ledger:8083"),
+        ("edit_file", "ledger-management:9083"),
+    ]
+    result = apply(a_plan, {a.id for a in a_plan.actions}, tmp_path / "copy")
+    assert {a.status for a in result.actions} == {ActionStatus.APPLIED}
+    settings = yaml.safe_load((tmp_path / "copy" / LEDGER_CONFIG).read_text())
+    assert settings["server"]["address"] == "${SERVER_ADDRESS:127.0.0.1}"
+    assert settings["management"]["server"]["address"] == "${MANAGEMENT_SERVER_ADDRESS:127.0.0.1}"
+
+
+@pytest.mark.parametrize(
+    ("files", "edited"),
+    [
+        ({"application.yml": YAML, "application.properties": ADDRESS}, "application.properties"),
+        (
+            {"application.yml": YAML + "  address: 0.0.0.0\n", "application.properties": "a=1\n"},
+            "application.yml",
+        ),
+        (
+            {"application.yml": YAML + "  address: 0.0.0.0\n", "application.properties": ADDRESS},
+            "application.properties",
+        ),
+        (
+            {"application.properties": ADDRESS, "config/application.yml": YAML + "  address: 0.0.0.0\n"},
+            "config/application.yml",
+        ),
+        ({"application.yml": YAML, "application-prod.properties": ADDRESS}, None),
+        ({"application.yml": YAML, "config/application-prod.yml": "server:\n  address: 0.0.0.0\n"}, None),
+        ({"application.yml": YAML, "../../../config/application.properties": ADDRESS}, None),
+    ],
+)
+def test_the_file_with_the_last_word_is_edited(make, project, files, edited):
+    folder = (project / LEDGER_CONFIG).parent
+    (project / LEDGER_CONFIG).unlink()
+    for name, text in files.items():
+        (folder / name).parent.mkdir(exist_ok=True)
+        (folder / name).write_text(text)
+    port_file = next(n for n, text in files.items() if "port" in text)
+    ledger = make.endpoint("ledger", 8083, f"ledger/src/main/resources/{port_file}", 2, routes=["GET /a"])
+    result = plan(make.report(project, [ledger]))
+    edits = [a.path for a in of_kind(result, ActionKind.EDIT_FILE)]
+    assert edits == ([f"ledger/src/main/resources/{edited}"] if edited else [])
+    assert len(of_kind(result, ActionKind.GATEWAY)) == len(edits)
+
+
+def test_actuator_with_its_own_base_path_is_blocked(make, project):
+    (project / API_CONFIG).write_text(
+        "server.port=8081\nserver.servlet.context-path=/shop\nmanagement.endpoints.web.base-path=/manage\n"
+    )
+    api = make.endpoint("api", 8081, API_CONFIG, 1, routes=["GET /shop/manage", "GET /shop/managers"])
+    assert routes(plan(make.report(project, [api])))[api.id]["block_paths"] == ["/shop/manage/"]
+
+
+def test_a_management_port_with_its_own_base_path_is_not_published(make, project):
+    (project / API_CONFIG).write_text(
+        "management.server.port=9081\nmanagement.endpoints.web.base-path=/manage\n"
+    )
+    management = make.endpoint("api-management", 9081, API_CONFIG, 1, routes=["GET /manage"])
+    (action,) = plan(make.report(project, [management])).actions
+    assert action.kind is ActionKind.EDIT_FILE and "management.server.address=" in action.after
+
+
+def test_internal_routes_that_cannot_be_blocked_are_named(make, project):
+    api = make.endpoint("api", 8081, API_CONFIG, routes=["GET /{tenant}/internal/y", "POST /{?}", "GET /a"])
+    (gateway,) = of_kind(plan(make.report(project, [api])), ActionKind.GATEWAY)
+    assert json.loads(gateway.after)["block_paths"] == []
+    assert "WARNING" in gateway.risk_note and "GET /{tenant}/internal/y" in gateway.risk_note
+    assert "could not read the path of POST /{?}" in gateway.risk_note
+
+
+def test_java_versions_in_the_advice(scan, make, project):
+    """Hybrid TLS is in JDK 27 and in JDK 25 from update 25.0.5."""
+    found = [make.finding("jdk-no-hybrid-tls", Risk.HARVEST_NOW), make.finding("http-client-plaintext")]
+    advice = plan(make.report(project, [], found)).actions
+    texts = [a.risk_note for a in of_kind(plan(scan), ActionKind.GATEWAY)] + [
+        " ".join(a.steps) for a in advice
+    ]
+    assert len(texts) == 4 and all("25.0.5" in text and "27" in text for text in texts)
 
 
 def test_findings_about_one_subject_become_one_action(make, project):

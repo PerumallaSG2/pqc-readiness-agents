@@ -9,6 +9,7 @@ from ..models import Action, ActionKind, Finding, Risk, Severity
 from . import ids
 
 MAX_PLACES = 8
+HYBRID_JAVA = "JDK 27, or JDK 25 from update 25.0.5"
 _ORDER = list(Severity)
 
 
@@ -63,8 +64,8 @@ TOPICS: dict[str, Topic] = {
             "Until this is done, keep the brokers on loopback or a private network.",
             "Add a second listener with protocol SSL (or SASL_SSL) to the broker, with ssl.enabled.protocols=TLSv1.3.",
             (
-                "Kafka uses the TLS of its JDK. Hybrid key exchange needs a Java with JEP 527 on both sides: JDK 27, or an "
-                "older LTS update for which your vendor confirms it. Check which Java versions your Kafka release supports."
+                f"Kafka uses the TLS of its JDK. Hybrid key exchange needs {HYBRID_JAVA}, on the broker and on every "
+                "client. Check which Java versions your Kafka release supports."
             ),
             "Move clients to security.protocol=SSL, then remove the PLAINTEXT listener.",
             "To refuse classical clients, start the broker with -Djdk.tls.namedGroups=X25519MLKEM768.",
@@ -86,7 +87,7 @@ TOPICS: dict[str, Topic] = {
             "In pg_hba.conf use hostssl instead of host for remote addresses.",
             (
                 "In the JDBC URL set sslmode=verify-full and sslrootcert. The driver uses the TLS of the JDK, so the client "
-                "also needs hybrid support there (JEP 527)."
+                f"also needs {HYBRID_JAVA}."
             ),
             (
                 "Check a real connection: SELECT ssl, version, cipher FROM pg_stat_ssl. It does not show the group, so probe "
@@ -111,7 +112,7 @@ TOPICS: dict[str, Topic] = {
         (
             (
                 "If TLS already works with the hybrid group but classical clients still get in: allow only X25519MLKEM768 when "
-                "all clients support it. In pqgate that is allow_classical=false; on JDK 27 it is "
+                "all clients support it. In pqgate that is allow_classical=false; in Java it is "
                 "-Djdk.tls.namedGroups=X25519MLKEM768."
             ),
             "If the endpoint has no hybrid TLS: put pqgate in front and bind the service to 127.0.0.1.",
@@ -127,7 +128,7 @@ TOPICS: dict[str, Topic] = {
             "For calls to another machine, use the https:// address of a gateway in front of the called service.",
             (
                 "The caller needs hybrid TLS as well. A Java client on JDK 21 has none, so pqgate would refuse it. Move the "
-                "caller to a Java with JEP 527, or set allow_classical for that route until then."
+                f"caller to {HYBRID_JAVA}, or set allow_classical for that route until then."
             ),
             (
                 "Internal paths are blocked on the public gateway routes. Give internal callers a route of their own on a "
@@ -145,7 +146,7 @@ TOPICS: dict[str, Topic] = {
                 "Put X25519MLKEM768 first in the list of groups (named groups, curves), or remove the list when the TLS "
                 "library already prefers it."
             ),
-            "The TLS library must support the group: OpenSSL 3.5, Go 1.24, JDK 27 or newer.",
+            f"The TLS library must support the group: OpenSSL 3.5 or newer, Go 1.24 or newer, or {HYBRID_JAVA}.",
         ),
     ),
     "code-key-exchange": Topic(
@@ -213,8 +214,11 @@ TOPICS: dict[str, Topic] = {
         "gateway only protects incoming HTTP.",
         "A new JDK can break agents, mocking libraries and code that uses internal classes. Run the full test suite.",
         (
-            "JDK 27 negotiates X25519MLKEM768 by default (JEP 527). It is not an LTS release.",
-            "To stay on an LTS release, ask your JDK vendor which update brings JEP 527 to it, and wait for that.",
+            (
+                "To stay on an LTS release, move to JDK 25, update 25.0.5 or newer. Since that update it prefers "
+                "X25519MLKEM768 by default. Earlier 25 updates don't have it."
+            ),
+            "JDK 27 has it from the start (JEP 527), but is not an LTS release. JDK 26 is not enough.",
             "Check that your Spring Boot, Kafka client and build plugins support the version you choose.",
             "After the change, check a real connection with the live probe. The version number alone proves nothing.",
         ),

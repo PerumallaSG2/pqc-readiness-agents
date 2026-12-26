@@ -6,6 +6,8 @@ import json
 
 FOLDER = "pqc"
 CONFIG = f"{FOLDER}/gateway.json"
+# In a gateway action only: ids of the edits it depends on. Not written to gateway.json.
+REQUIRES = "requires_edits"
 CERT_SCRIPT = f"{FOLDER}/make-dev-cert.sh"
 
 _CERT_SCRIPT = """\
@@ -64,7 +66,10 @@ Good to know:
 - Paths in `block_paths` answer 404. Service-to-service calls on this machine keep using the 127.0.0.1 ports.
 - Older clients are refused on purpose. If one can't be updated yet, `"allow_classical": true` lets classical clients in
   on that route. Their traffic can then be recorded and decrypted later.
+- Java clients need JDK 27, or JDK 25 from update 25.0.5. JDK 21 and 17 are refused.
 - After renewing the certificate, send the process SIGHUP.
+- You can change the files in this folder. A rollback keeps a changed one beside the original name, as
+  `gateway.json.changed`.
 """
 
 _GITIGNORE = "*.pem\n"

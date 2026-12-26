@@ -40,6 +40,7 @@ The config is JSON only. Certificate paths start at the config file's folder. Un
 
 - Traffic between client and gateway that is recorded today can't be decrypted later by breaking only X25519.
 - A client that offers no hybrid group is refused with a `handshake_failure` alert, and is counted.
+  Clients need for example OpenSSL 3.5, Go 1.24, JDK 27, or JDK 25 from update 25.0.5.
 
 What it does not do: it does not check who the caller is, the certificate is still a classical one, and the hop from the
 gateway to the service is plain HTTP on the same machine.

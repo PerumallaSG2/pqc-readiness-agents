@@ -39,6 +39,19 @@ def replace_line(text: str, number: int, new: str) -> Edit | None:
     return _with_context(lines, number, body, new.replace("\n", ending))
 
 
+def replace_span(text: str, start: int, end: int, new: str) -> Edit | None:
+    """Replaces text[start:end], with as little around it as needed to be unique."""
+    line_starts = [0, *(m.end() for m in re.finditer("\n", text))]
+    line_ends = [*(m.start() for m in re.finditer("\n", text)), len(text)]
+    lefts = [start, *(i for i in reversed(line_starts) if i < start)]
+    rights = [end, *(i for i in line_ends if i > end)]
+    for left, right in [*((left, end) for left in lefts), *((0, right) for right in rights)]:
+        before = text[left:right]
+        if before and text.count(before) == 1:
+            return Edit(before, text[left:start] + new + text[end:right])
+    return None
+
+
 def _with_context(lines: list[str], number: int, body: str, new: str) -> Edit | None:
     """Adds lines above, then below, until the text is unique in the file."""
     text = "".join(lines)

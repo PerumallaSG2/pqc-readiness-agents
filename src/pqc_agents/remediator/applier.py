@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
 from pathlib import Path
 
 from ..models import Action, ActionKind, ActionStatus, AppliedAction, GatewayRoute, Plan, RemediationResult
@@ -18,10 +17,11 @@ def apply(plan: Plan, approved: set[str], workdir: Path) -> RemediationResult:
     if unknown := set(approved) - set(actions):
         raise ValueError(f"Not in this plan: {', '.join(sorted(unknown))}")
 
+    units = _units(plan.actions)
     target, copy = Path(plan.target).resolve(), Path(workdir).resolve()
     workcopy.make(target, copy)
     run = _Run(copy, set(approved))
-    for unit in _units(plan.actions):
+    for unit in units:
         run.apply(unit)
     return RemediationResult(
         target=str(target),
@@ -31,15 +31,32 @@ def apply(plan: Plan, approved: set[str], workdir: Path) -> RemediationResult:
     )
 
 
-def _units(actions: Iterable[Action]) -> list[list[Action]]:
-    """A gateway and the edits for the same endpoint belong together. Everything else stands alone."""
-    actions = list(actions)
-    gateways = {a.endpoint_id for a in actions if a.kind is ActionKind.GATEWAY and a.endpoint_id}
-    units: dict[str, list[Action]] = {}
-    for a in actions:
-        together = a.endpoint_id in gateways and a.kind is not ActionKind.MANUAL
-        units.setdefault(f"endpoint {a.endpoint_id}" if together else f"action {a.id}", []).append(a)
-    return list(units.values())
+def _units(actions: list[Action]) -> list[list[Action]]:
+    """What has to be applied together: a gateway, the edits for its endpoint, and the edits it names.
+
+    Two gateways that depend on the same edit form one unit with it. Applying the edit for one of them would close the
+    port of the other without a replacement.
+    """
+    by_id = {a.id: a for a in actions}
+    unit_of = {a.id: {a.id} for a in actions}
+    for gateway in (a for a in actions if a.kind is ActionKind.GATEWAY):
+        needed = _requires(gateway)
+        if missing := set(needed) - set(by_id):
+            raise ValueError(
+                f"{gateway.id} needs actions that are not in this plan: {', '.join(sorted(missing))}"
+            )
+        same_endpoint = [
+            a.id
+            for a in actions
+            if a.kind is not ActionKind.MANUAL
+            and gateway.endpoint_id
+            and a.endpoint_id == gateway.endpoint_id
+        ]
+        joined = set().union(*(unit_of[i] for i in [gateway.id, *needed, *same_endpoint]))
+        for member in joined:
+            unit_of[member] = joined
+    units = {id(members): members for members in unit_of.values()}
+    return [[a for a in actions if a.id in members] for members in units.values()]
 
 
 class _Run:
@@ -111,10 +128,19 @@ class _Run:
 def _route(action: Action) -> dict[str, object]:
     try:
         route = json.loads(action.after or "")
+        route.pop(gateway_files.REQUIRES, None)
         _public_part(route)
     except (ValueError, AttributeError, TypeError):
         raise ChangeError("The gateway route in this action is not valid") from None
     return route
+
+
+def _requires(action: Action) -> list[str]:
+    """Ids of the edits that a gateway action names."""
+    try:
+        return list(json.loads(action.after or "").get(gateway_files.REQUIRES, []))
+    except (ValueError, AttributeError, TypeError):
+        return []  # reported when the action is applied
 
 
 def _public_part(route: dict[str, object]) -> GatewayRoute:

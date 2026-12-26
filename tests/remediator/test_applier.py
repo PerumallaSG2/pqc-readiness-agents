@@ -238,7 +238,83 @@ def test_rollback_leaves_a_generated_key_and_says_so(scan, tmp_path):
     result = apply(a_plan, everything(a_plan), tmp_path / "copy")
     (tmp_path / "copy/pqc/dev-key.pem").write_text("x")
     assert "pqc/dev-key.pem" in rollback(result).actions[0].detail
-    assert [p.name for p in (tmp_path / "copy/pqc").iterdir()] == ["dev-key.pem"]
+    # .gitignore stays as well: it keeps the key out of git.
+    assert {p.name for p in (tmp_path / "copy/pqc").iterdir()} == {".gitignore", "dev-key.pem"}
+
+
+def test_rollback_after_changing_the_gateway_configuration(scan, project, tmp_path):
+    """The guide tells people to set their own certificate in gateway.json. That must not block a rollback."""
+    a_plan = plan(scan)
+    result = apply(a_plan, everything(a_plan), tmp_path / "copy")
+    config = tmp_path / "copy/pqc/gateway.json"
+    changed = config.read_text().replace("dev-cert.pem", "/etc/tls/real.pem")
+    config.write_text(changed)
+    (config.parent / "gateway.json.changed").write_text("from an earlier rollback")
+    undone = rollback(result)
+    assert undone.actions[0].status is ActionStatus.ROLLED_BACK
+    assert "pqc/gateway.json.changed1" in undone.actions[0].detail
+    assert not config.exists() and (config.parent / "gateway.json.changed1").read_text() == changed
+    assert (config.parent / "gateway.json.changed").read_text() == "from an earlier rollback"
+    assert (tmp_path / "copy" / API_CONFIG).read_bytes() == (project / API_CONFIG).read_bytes()
+
+
+def two_ports_one_edit(make, project):
+    """Both endpoints get their address from the same line."""
+    (project / API_CONFIG).write_text("server.address=0.0.0.0\nserver.port=8081\n")
+    return plan(
+        make.report(
+            project, [make.endpoint("a", 8081, API_CONFIG, 2), make.endpoint("b", 8082, API_CONFIG, 2)]
+        )
+    )
+
+
+def test_gateways_that_share_an_edit_need_it_and_each_other(make, project, tmp_path):
+    a_plan = two_ports_one_edit(make, project)
+    first, shared, second = a_plan.actions
+    assert [a.kind for a in a_plan.actions] == [ActionKind.GATEWAY, ActionKind.EDIT_FILE, ActionKind.GATEWAY]
+    assert shared.finding_ids == sorted(first.finding_ids + second.finding_ids)
+    cases = [
+        {first.id},
+        {second.id},
+        {first.id, second.id},
+        {shared.id},
+        {first.id, shared.id},
+        {second.id, shared.id},
+    ]
+    for number, approved in enumerate(cases):
+        result = apply(a_plan, approved, tmp_path / str(number))
+        assert {a.status for a in result.actions} == {F, R} or len(approved) == 3
+        assert (
+            result.routes == []
+            and "server.address=0.0.0.0" in (tmp_path / str(number) / API_CONFIG).read_text()
+        )
+    result = apply(a_plan, everything(a_plan), tmp_path / "all")
+    assert {a.status for a in result.actions} == {A} and len(result.routes) == 2
+    assert "requires_edits" not in (tmp_path / "all/pqc/gateway.json").read_text()
+
+
+def test_a_gateway_whose_edit_is_missing_from_the_plan_is_an_error(scan, tmp_path):
+    a_plan = plan(scan)
+    a_plan.actions = [a for a in a_plan.actions if a.kind is not ActionKind.EDIT_FILE]
+    with pytest.raises(ValueError, match="not in this plan"):
+        apply(a_plan, set(), tmp_path / "copy")
+    assert not (tmp_path / "copy").exists()
+
+
+def test_two_ports_on_one_line_are_changed_separately(make, project, tmp_path):
+    (project / COMPOSE_FILE).write_text(
+        'services:\n  web:\n    image: x\n    ports: ["8081:8080", "8091:8080"]\n'
+    )
+    ports = [make.endpoint("web", port, COMPOSE_FILE, 4) for port in (8081, 8091)]
+    a_plan = plan(make.report(project, ports))
+    result = apply(a_plan, everything(a_plan), tmp_path / "both")
+    assert [a.status for a in result.actions] == [A] * 4
+    assert '["127.0.0.1:8081:8080", "127.0.0.1:8091:8080"]' in (tmp_path / "both" / COMPOSE_FILE).read_text()
+    rollback(result)
+    assert (tmp_path / "both" / COMPOSE_FILE).read_text() == (project / COMPOSE_FILE).read_text()
+    second = {a.id for a in a_plan.actions if a.endpoint_id == "web:8091"}
+    apply(a_plan, second, tmp_path / "one")
+    assert '["8081:8080", "127.0.0.1:8091:8080"]' in (tmp_path / "one" / COMPOSE_FILE).read_text()
 
 
 def test_rollback_without_a_record(scan, tmp_path):
