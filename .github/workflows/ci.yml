@@ -15,6 +15,7 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" # the container runs as another user
       - uses: actions/setup-go@v5
         with:
           go-version-file: gateway/go.mod
