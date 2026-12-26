@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import sqlite3
 import uuid
 from collections.abc import Callable
@@ -50,6 +51,7 @@ class RunView:
     run_id: str
     folder: Path
     waiting: bool  # True while a person still has to approve
+    unfinished: bool  # True if the program was stopped in the middle; see Runner.resume
     state: State
 
     @property
@@ -93,6 +95,8 @@ class Runner:
 
     def approve(self, run_id: str, approved: set[str]) -> RunView:
         view = self.view(run_id)
+        if view.unfinished:
+            raise ValueError(f"Run {run_id} was interrupted. Continue it with: pqc-agents resume {run_id}")
         if not view.waiting:
             raise ValueError(f"Run {run_id} is not waiting for approval")
         unknown = approved - approvable(view.plan)
@@ -100,11 +104,17 @@ class Runner:
             raise ValueError(f"Not in this plan: {', '.join(sorted(unknown))}")
         return self._advance(run_id, Command(resume=sorted(approved)))
 
+    def resume(self, run_id: str) -> RunView:
+        """Continue a run that was interrupted, with the approval that was already given."""
+        if not self.view(run_id).unfinished:
+            raise ValueError(f"Run {run_id} was not interrupted")
+        return self._advance(run_id, None)
+
     def recheck(self, run_id: str, host: str | None = None) -> RunView:
         """Scan the changed copy again, this time with live checks, and rewrite the documents."""
         view = self.view(run_id)
-        if view.result is None:
-            raise ValueError(f"Run {run_id} has no applied changes yet")
+        if view.result is None or view.unfinished:
+            raise ValueError(f"Run {run_id} has no finished changes yet")
         state = dict(view.state) | {"live": True, "host": host or view.state.get("host")}
         state |= self._verify(state, run_id)
         state |= self._document(state, run_id)
@@ -114,8 +124,8 @@ class Runner:
 
     def rollback(self, run_id: str) -> RunView:
         view = self.view(run_id)
-        if view.result is None:
-            raise ValueError(f"Run {run_id} has no applied changes yet")
+        if view.result is None or view.unfinished:
+            raise ValueError(f"Run {run_id} has no finished changes yet")
         state: State = {"result": _dump(remediator.rollback(view.result))}
         merged = dict(view.state) | state
         state |= self._verify(merged, run_id)
@@ -130,7 +140,8 @@ class Runner:
             raise ValueError(f"No run {run_id} in {self.runs}")
         with self._graph(run_id) as graph:
             snapshot = graph.get_state(_config(run_id))
-        return RunView(run_id, folder, "approve" in snapshot.next, snapshot.values)
+        waiting = "approve" in snapshot.next and bool(snapshot.interrupts)
+        return RunView(run_id, folder, waiting, bool(snapshot.next) and not waiting, snapshot.values)
 
     def folder(self, run_id: str) -> Path:
         if not RUN_ID.fullmatch(run_id):
@@ -139,7 +150,7 @@ class Runner:
 
     # --- workflow -------------------------------------------------------------------------------------------------
 
-    def _advance(self, run_id: str, step: State | Command) -> RunView:
+    def _advance(self, run_id: str, step: State | Command | None) -> RunView:
         with self._graph(run_id) as graph:
             graph.invoke(step, _config(run_id))
         return self.view(run_id)
@@ -190,7 +201,12 @@ class Runner:
         return {"approved": sorted(set(answer) & approvable(plan))}
 
     def _fix(self, state: State, run_id: str) -> State:
-        workdir = self.folder(run_id) / "fixed"
+        copies = self.folder(run_id) / "fixed"
+        if copies.exists():  # left over from an interrupted run, and never recorded as a result
+            shutil.rmtree(copies)
+        copies.mkdir()
+        # Same folder name as the original: a service without a configured name is named after its folder.
+        workdir = copies / Path(state["target"]).name
         result = remediator.apply(Plan.model_validate(state["plan"]), set(state["approved"]), workdir)
         self._save(run_id, "result.json", _dump(result))
         return {"result": _dump(result)}

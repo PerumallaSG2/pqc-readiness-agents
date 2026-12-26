@@ -18,7 +18,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         return args.run(args)
-    except (ValueError, FileNotFoundError, ImportError) as e:
+    except (ValueError, OverflowError, OSError, ImportError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
 
@@ -48,6 +48,9 @@ def _parser() -> argparse.ArgumentParser:
     pick.add_argument("--all", action="store_true", help="approve every automatic fix")
     pick.add_argument("--none", action="store_true", help="approve nothing, only write the report")
     pick.add_argument("--ids", nargs="+", metavar="ID", help="approve only these fixes")
+
+    c = command("resume", _resume, "Continue a run that was interrupted.")
+    c.add_argument("run_id")
 
     c = command("verify", _verify, "Check the running, fixed services live and update the report.")
     c.add_argument("run_id")
@@ -91,6 +94,14 @@ def _approve(args: argparse.Namespace) -> int:
     return _print_result(runner.approve(args.run_id, approved))
 
 
+def _resume(args: argparse.Namespace) -> int:
+    view = Runner(args.runs).resume(args.run_id)
+    if view.waiting:
+        _print_plan(view)
+        return 0
+    return _print_result(view)
+
+
 def _verify(args: argparse.Namespace) -> int:
     view = Runner(args.runs).recheck(args.run_id, args.host)
     _print_probes(view.after.probes)
@@ -99,7 +110,9 @@ def _verify(args: argparse.Namespace) -> int:
 
 
 def _rollback(args: argparse.Namespace) -> int:
-    return _print_result(Runner(args.runs).rollback(args.run_id))
+    view = Runner(args.runs).rollback(args.run_id)
+    _print_result(view)
+    return 1 if any(a.status is ActionStatus.APPLIED for a in view.result.actions) else 0
 
 
 def _monitor(args: argparse.Namespace) -> int:
@@ -108,9 +121,10 @@ def _monitor(args: argparse.Namespace) -> int:
     view = Runner(args.runs).view(args.run_id)
     monitor = make_monitor(view, host=args.host, gateway_metrics=args.gateway_metrics, webhook=args.webhook)
     if args.once:
-        probes, _ = monitor.check_once()
+        probes, alerts = monitor.check_once()
         _print_probes(probes)
-        return 0 if all(e.ok for e in monitor.status().endpoints) else 1
+        worse = any(a.severity is not Severity.INFO for a in alerts)
+        return 1 if worse or not all(e.ok for e in monitor.status().endpoints) else 0
     stop = threading.Event()
     for name in (signal.SIGINT, signal.SIGTERM):
         signal.signal(name, lambda *_: stop.set())
@@ -146,6 +160,7 @@ _STATE_TEXT = {
     TlsState.FALLBACK: "partly: also accepts classical clients",
     TlsState.CLASSICAL: "not quantum-safe: classical TLS",
     TlsState.PLAINTEXT: "not encrypted",
+    TlsState.UNKNOWN: "could not be judged",
     TlsState.DOWN: "not reachable",
 }
 

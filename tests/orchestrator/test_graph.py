@@ -73,7 +73,7 @@ def test_approval_works_from_a_new_process_and_applies_only_what_was_approved(ca
     view = Runner(tmp_path / "runs").approve(run_id, {"fix-2"})
     assert not view.waiting
     assert ("apply", ["fix-2"]) in calls
-    assert [c for c in calls if c[0] == "scan"] == [("scan", "service", False), ("scan", "fixed", False)]
+    assert [c for c in calls if c[0] == "scan"] == [("scan", "service", False), ("scan", "service", False)]
     assert (view.folder / "report" / "CHANGES.md").is_file()
 
 
@@ -110,7 +110,7 @@ def test_recheck_scans_the_changed_copy_live(calls, target, tmp_path):
     run_id = runner.start(target).run_id
     runner.approve(run_id, {"fix-1"})
     runner.recheck(run_id)
-    assert [c for c in calls if c[0] == "scan"][-1] == ("scan", "fixed", True)
+    assert [c for c in calls if c[0] == "scan"][-1] == ("scan", "service", True)
     assert not runner.view(run_id).waiting
 
 
@@ -138,3 +138,26 @@ def test_a_host_is_used_for_every_endpoint(calls, target, tmp_path, monkeypatch)
     monkeypatch.setattr(graph.scanner, "scan", scan)
     Runner(tmp_path / "runs").start(target, live=True, host="192.0.2.7")
     assert asked[-1] == (True, {"a": "192.0.2.7", "b": "192.0.2.7"})
+
+
+def test_an_interrupted_fix_can_be_resumed_with_the_same_approval(calls, target, tmp_path, monkeypatch):
+    runner = Runner(tmp_path / "runs")
+    run_id = runner.start(target).run_id
+    apply = graph.remediator.apply
+
+    def crash(plan, approved, workdir):
+        apply(plan, approved, workdir)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(graph.remediator, "apply", crash)
+    with pytest.raises(KeyboardInterrupt):
+        runner.approve(run_id, {"fix-2"})
+    monkeypatch.setattr(graph.remediator, "apply", apply)
+
+    assert runner.view(run_id).unfinished
+    with pytest.raises(ValueError, match="resume"):
+        runner.approve(run_id, {"fix-1"})
+    view = Runner(tmp_path / "runs").resume(run_id)
+    assert not view.unfinished and view.state["approved"] == ["fix-2"]
+    with pytest.raises(ValueError, match="not interrupted"):
+        runner.resume(run_id)

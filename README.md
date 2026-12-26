@@ -22,8 +22,8 @@ flowchart LR
 
 Traffic with a classical key exchange (RSA, ECDH) can be recorded today and decrypted once a large quantum computer
 exists ("harvest now, decrypt later"). NIST IR 8547 (October 2026) deprecates RSA and elliptic-curve cryptography after
-2030 and disallows it after 2035. Java only got post-quantum TLS in JDK 27
-([JEP 527](https://openjdk.org/jeps/527)), so a service on Java 21 can't do it by itself. A gateway in front of it can.
+2030 and disallows it after 2035. Java only got post-quantum TLS in JDK 27 ([JEP 527](https://openjdk.org/jeps/527),
+September 2026) and in the 25.0.5 update, so a service on Java 21 can't do it by itself. A gateway in front of it can.
 
 ## Result on a real project
 
@@ -52,11 +52,11 @@ pip install -e '.[semgrep]'
 (cd gateway && go build -o ../bin/pqgate .)
 
 pqc-agents run ../my-service            # scan and plan, changes nothing
-pqc-agents approve <run> --all          # or --ids <id> <id>; changes a copy in runs/<run>/fixed
+pqc-agents approve <run> --all          # or --ids <id> <id>; changes a copy in runs/<run>/fixed/my-service
 ```
 
 Start your services from the changed copy (or `python examples/stub_services.py 127.0.0.1 8081 8083` as stand-ins),
-then the gateway as described in `runs/<run>/fixed/pqc/START-GATEWAY.md`, and check the result:
+then the gateway as described in `pqc/START-GATEWAY.md` in the copy, and check the result:
 
 ```bash
 pqc-agents verify <run> --host <LAN address of this machine>
@@ -90,7 +90,7 @@ instruct the model can spoil a note, but can't hide a finding or change a fix.
   key exchange each connection used, and that classical-only clients are refused.
 - Certificates are still classical (ECDSA). Forging one needs a quantum computer at the time of the connection, so
   recorded traffic stays safe, but ML-DSA certificates are the next step once CAs issue them.
-- Refusing classical clients locks out older ones, Java before JDK 27 included. `allow_classical` in `gateway.json` allows
+- Refusing classical clients locks out older ones, Java before 25.0.5 included. `allow_classical` in `gateway.json` allows
   a transition period, and the monitor reports it as weaker.
 - The gateway handles HTTP only. It adds no authentication.
 - Source code rules cover Java. Config checks cover Spring, Docker Compose, nginx, sshd and PEM files.

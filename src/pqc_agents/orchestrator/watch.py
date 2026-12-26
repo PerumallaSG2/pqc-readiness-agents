@@ -36,6 +36,8 @@ def _watched(view: RunView, host: str | None) -> tuple[list[Endpoint], dict[str,
     routes = view.result.routes
     gateway_ports = {int(r.listen.rpartition(":")[2]) for r in routes}
     behind_gateway = {r.endpoint_id for r in routes}
+    if missing := behind_gateway - {e.id for e in view.after.endpoints}:
+        raise ValueError(f"The rescan did not find {', '.join(sorted(missing))}, so its gateway can't be monitored")
     services = [e for e in view.after.endpoints if e.port not in gateway_ports]
     shown = [e for e in services if e.id in behind_gateway or e.exposure is not Exposure.LOCAL]
     watched, expected = after_conversion(shown, routes, host=host or "127.0.0.1", outside_host=host)
