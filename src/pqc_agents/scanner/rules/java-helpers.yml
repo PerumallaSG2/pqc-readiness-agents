@@ -1,0 +1,39 @@
+# Hash helpers from common libraries, and http:// addresses written into HTTP client code.
+rules:
+  - id: digest.md5-helper
+    languages: [java]
+    severity: INFO
+    message: MD5
+    metadata: {use: digest}
+    pattern-either:
+      - pattern: DigestUtils.md5(...)
+      - pattern: DigestUtils.md5Hex(...)
+      - pattern: DigestUtils.md5Digest(...)
+      - pattern: DigestUtils.md5DigestAsHex(...)
+      - pattern: Hashing.md5()
+  - id: digest.sha1-helper
+    languages: [java]
+    severity: INFO
+    message: SHA-1
+    metadata: {use: digest}
+    pattern-either:
+      - pattern: DigestUtils.sha1(...)
+      - pattern: DigestUtils.sha1Hex(...)
+      - pattern: Hashing.sha1()
+  - id: url.client
+    languages: [java]
+    severity: INFO
+    message: $URL
+    metadata: {use: url}
+    patterns:
+      - pattern-either:
+          - pattern: URI.create("$URL")
+          - pattern: new URI("$URL")
+          - pattern: new URL("$URL")
+          - pattern: RestClient.create("$URL")
+          - pattern: WebClient.create("$URL")
+          - pattern: $B.baseUrl("$URL")
+          - pattern: $B.rootUri("$URL")
+      - metavariable-regex:
+          metavariable: $URL
+          regex: ^http://.+

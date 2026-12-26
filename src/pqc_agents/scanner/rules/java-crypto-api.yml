@@ -1,0 +1,121 @@
+# Java's own crypto API: every X.getInstance("algorithm"). Semgrep reads code, not text, so comments and class
+# names don't match, and an algorithm kept in a constant is still found.
+# "message" is the algorithm; algorithms.py decides what it means. A name chosen at run time gives "message: dynamic".
+rules:
+  - id: keygen.KeyPairGenerator
+    languages: [java]
+    severity: INFO
+    message: $ALG
+    metadata: {use: keygen}
+    pattern-either:
+      - pattern: KeyPairGenerator.getInstance("$ALG", ...)
+      - pattern: java.security.KeyPairGenerator.getInstance("$ALG", ...)
+  - id: keyfactory.KeyFactory
+    languages: [java]
+    severity: INFO
+    message: $ALG
+    metadata: {use: keyfactory}
+    pattern-either:
+      - pattern: KeyFactory.getInstance("$ALG", ...)
+      - pattern: java.security.KeyFactory.getInstance("$ALG", ...)
+  - id: signature.Signature
+    languages: [java]
+    severity: INFO
+    message: $ALG
+    metadata: {use: signature}
+    pattern-either:
+      - pattern: Signature.getInstance("$ALG", ...)
+      - pattern: java.security.Signature.getInstance("$ALG", ...)
+  - id: keyagreement.KeyAgreement
+    languages: [java]
+    severity: INFO
+    message: $ALG
+    metadata: {use: keyagreement}
+    pattern-either:
+      - pattern: KeyAgreement.getInstance("$ALG", ...)
+      - pattern: javax.crypto.KeyAgreement.getInstance("$ALG", ...)
+  - id: cipher.Cipher
+    languages: [java]
+    severity: INFO
+    message: $ALG
+    metadata: {use: cipher}
+    pattern-either:
+      - pattern: Cipher.getInstance("$ALG", ...)
+      - pattern: javax.crypto.Cipher.getInstance("$ALG", ...)
+  - id: secretkey.KeyGenerator
+    languages: [java]
+    severity: INFO
+    message: $ALG
+    metadata: {use: secretkey}
+    pattern-either:
+      - pattern: KeyGenerator.getInstance("$ALG", ...)
+      - pattern: javax.crypto.KeyGenerator.getInstance("$ALG", ...)
+  - id: secretkey.SecretKeyFactory
+    languages: [java]
+    severity: INFO
+    message: $ALG
+    metadata: {use: secretkey}
+    pattern-either:
+      - pattern: SecretKeyFactory.getInstance("$ALG", ...)
+      - pattern: javax.crypto.SecretKeyFactory.getInstance("$ALG", ...)
+  - id: digest.MessageDigest
+    languages: [java]
+    severity: INFO
+    message: $ALG
+    metadata: {use: digest}
+    pattern-either:
+      - pattern: MessageDigest.getInstance("$ALG", ...)
+      - pattern: java.security.MessageDigest.getInstance("$ALG", ...)
+  - id: mac.Mac
+    languages: [java]
+    severity: INFO
+    message: $ALG
+    metadata: {use: mac}
+    pattern-either:
+      - pattern: Mac.getInstance("$ALG", ...)
+      - pattern: javax.crypto.Mac.getInstance("$ALG", ...)
+  - id: kem.KEM
+    languages: [java]
+    severity: INFO
+    message: $ALG
+    metadata: {use: kem}
+    pattern-either:
+      - pattern: KEM.getInstance("$ALG", ...)
+      - pattern: javax.crypto.KEM.getInstance("$ALG", ...)
+  - id: tls.SSLContext
+    languages: [java]
+    severity: INFO
+    message: $ALG
+    metadata: {use: tls}
+    pattern-either:
+      - pattern: SSLContext.getInstance("$ALG", ...)
+      - pattern: javax.net.ssl.SSLContext.getInstance("$ALG", ...)
+  - id: dynamic
+    languages: [java]
+    severity: INFO
+    message: dynamic
+    metadata: {use: dynamic}
+    patterns:
+      - pattern-either:
+          - pattern: KeyPairGenerator.getInstance($X, ...)
+          - pattern: KeyFactory.getInstance($X, ...)
+          - pattern: Signature.getInstance($X, ...)
+          - pattern: KeyAgreement.getInstance($X, ...)
+          - pattern: Cipher.getInstance($X, ...)
+          - pattern: KeyGenerator.getInstance($X, ...)
+          - pattern: SecretKeyFactory.getInstance($X, ...)
+          - pattern: MessageDigest.getInstance($X, ...)
+          - pattern: Mac.getInstance($X, ...)
+          - pattern: KEM.getInstance($X, ...)
+          - pattern: SSLContext.getInstance($X, ...)
+      - pattern-not: KeyPairGenerator.getInstance("...", ...)
+      - pattern-not: KeyFactory.getInstance("...", ...)
+      - pattern-not: Signature.getInstance("...", ...)
+      - pattern-not: KeyAgreement.getInstance("...", ...)
+      - pattern-not: Cipher.getInstance("...", ...)
+      - pattern-not: KeyGenerator.getInstance("...", ...)
+      - pattern-not: SecretKeyFactory.getInstance("...", ...)
+      - pattern-not: MessageDigest.getInstance("...", ...)
+      - pattern-not: Mac.getInstance("...", ...)
+      - pattern-not: KEM.getInstance("...", ...)
+      - pattern-not: SSLContext.getInstance("...", ...)

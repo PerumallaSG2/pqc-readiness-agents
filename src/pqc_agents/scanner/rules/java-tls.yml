@@ -1,0 +1,26 @@
+# TLS versions and key exchange groups set in code.
+rules:
+  - id: tls.protocol-list
+    languages: [java]
+    severity: INFO
+    message: $ALG
+    metadata: {use: tls}
+    patterns:
+      - pattern-either:
+          - pattern: $X.setProtocols(new String[]{..., "$ALG", ...})
+          - pattern: $X.setEnabledProtocols(new String[]{..., "$ALG", ...})
+      - metavariable-regex:
+          metavariable: $ALG
+          regex: ^(SSL|TLS).*
+  - id: groups.setNamedGroups
+    languages: [java]
+    severity: INFO
+    message: $LIST
+    metadata: {use: groups}
+    pattern: $X.setNamedGroups($LIST)
+  - id: groups.system-property
+    languages: [java]
+    severity: INFO
+    message: $LIST
+    metadata: {use: groups}
+    pattern: System.setProperty("jdk.tls.namedGroups", $LIST)

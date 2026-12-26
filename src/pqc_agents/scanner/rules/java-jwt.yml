@@ -1,0 +1,28 @@
+# Token signatures and token encryption: jjwt, Nimbus, Spring Security, Auth0 java-jwt.
+rules:
+  - id: jwt.constant
+    languages: [java]
+    severity: INFO
+    message: $ALG
+    metadata: {use: jwt}
+    patterns:
+      - pattern-either:
+          - pattern: SignatureAlgorithm.$ALG
+          - pattern: MacAlgorithm.$ALG
+          - pattern: Jwts.SIG.$ALG
+          - pattern: Jwts.KEY.$ALG
+          - pattern: JWSAlgorithm.$ALG
+          - pattern: JWEAlgorithm.$ALG
+      - metavariable-regex:
+          metavariable: $ALG
+          regex: ^((RS|PS|ES|HS)(256|384|512)K?|EdDSA|Ed25519|Ed448|RSA_?OAEP.*|RSA1_5|ECDH_ES.*|ML_DSA.*)$
+  - id: jwt.auth0
+    languages: [java]
+    severity: INFO
+    message: $ALG
+    metadata: {use: jwt}
+    patterns:
+      - pattern: Algorithm.$ALG(...)
+      - metavariable-regex:
+          metavariable: $ALG
+          regex: ^(RSA|ECDSA|HMAC)(256|384|512)$
