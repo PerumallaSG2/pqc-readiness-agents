@@ -1,0 +1,276 @@
+{
+  "commit": "9902f0a",
+  "scanned": "2026-12-26",
+  "files": 263,
+  "problems": {
+    "before": {
+      "critical": 7,
+      "high": 0,
+      "medium": 1,
+      "low": 12
+    },
+    "after": {
+      "critical": 0,
+      "high": 0,
+      "medium": 2,
+      "low": 20
+    }
+  },
+  "endpoints": [
+    {
+      "id": "payment-api:8081",
+      "service": "payment-api",
+      "port": 8081,
+      "protocol": "http",
+      "routes": [
+        "GET /internal/reconciliation/payments",
+        "POST /payments",
+        "GET /payments/{id}",
+        "POST /payments/{id}/review"
+      ],
+      "problem": "HTTP endpoint without TLS: payment-api:8081",
+      "severity": "critical",
+      "fix": {
+        "title": "Put a quantum-safe TLS gateway in front of payment-api:8081 (port 8481)",
+        "why": "payment-api:8081 has no encryption and other machines can reach it. The gateway accepts only TLS 1.3 with X25519MLKEM768 and passes requests to the service on this machine.",
+        "breaks": "Clients must use https:// on port 8481 and support TLS 1.3 with X25519MLKEM768. Older browsers, OpenSSL before 3.5 and older Java versions are refused (Java needs JDK 27, or JDK 25 from update 25.0.5). Requests to /internal/ get 404 at the gateway. The gateway encrypts; it does not check who the caller is. Works only together with the change that moves the service to loopback; both are applied or neither.",
+        "diffs": [
+          "--- /dev/null\n+++ b/pqc/gateway.json\n@@ -0,0 +1,16 @@\n+{\n+  \"cert_file\": \"dev-cert.pem\",\n+  \"key_file\": \"dev-key.pem\",\n+  \"admin_listen\": \"127.0.0.1:9464\",\n+  \"routes\": [\n+    {\n+      \"endpoint_id\": \"payment-api:8081\",\n+      \"listen\": \"0.0.0.0:8481\",\n+      \"upstream\": \"http://127.0.0.1:8081\",\n+      \"allow_classical\": false,\n+      \"block_paths\": [\n+        \"/internal/\"\n+      ]\n+    }\n+  ]\n+}\n",
+          "--- a/services/payment-api/src/main/resources/application.properties\n+++ b/services/payment-api/src/main/resources/application.properties\n@@ -2,6 +2,7 @@\n # Server\n # ===============================\n server.port=8081\n+server.address=${SERVER_ADDRESS:127.0.0.1}\n spring.application.name=payment-api\n \n # ===============================\n"
+        ],
+        "helpers": [
+          "pqc/make-dev-cert.sh",
+          "pqc/START-GATEWAY.md",
+          "pqc/.gitignore"
+        ],
+        "after": {
+          "state": "protected",
+          "port": 8481,
+          "group": "X25519MLKEM768"
+        }
+      }
+    },
+    {
+      "id": "ledger-service:8083",
+      "service": "ledger-service",
+      "port": 8083,
+      "protocol": "http",
+      "routes": [
+        "POST /accounts",
+        "GET /accounts/{id}",
+        "POST /accounts/{id}/deposits",
+        "POST /holds",
+        "GET /holds/{id}",
+        "POST /holds/{id}/capture",
+        "POST /holds/{id}/release",
+        "POST /reconciliation/runs",
+        "GET /reconciliation/runs/latest",
+        "GET /reconciliation/runs/{id}"
+      ],
+      "problem": "HTTP endpoint without TLS: ledger-service:8083",
+      "severity": "critical",
+      "fix": {
+        "title": "Put a quantum-safe TLS gateway in front of ledger-service:8083 (port 8483)",
+        "why": "ledger-service:8083 has no encryption and other machines can reach it. The gateway accepts only TLS 1.3 with X25519MLKEM768 and passes requests to the service on this machine.",
+        "breaks": "Clients must use https:// on port 8483 and support TLS 1.3 with X25519MLKEM768. Older browsers, OpenSSL before 3.5 and older Java versions are refused (Java needs JDK 27, or JDK 25 from update 25.0.5). The gateway encrypts; it does not check who the caller is. Works only together with the change that moves the service to loopback; both are applied or neither.",
+        "diffs": [
+          "--- a/pqc/gateway.json\n+++ b/pqc/gateway.json\n@@ -11,6 +11,13 @@\n       \"block_paths\": [\n         \"/internal/\"\n       ]\n+    },\n+    {\n+      \"endpoint_id\": \"ledger-service:8083\",\n+      \"listen\": \"0.0.0.0:8483\",\n+      \"upstream\": \"http://127.0.0.1:8083\",\n+      \"allow_classical\": false,\n+      \"block_paths\": []\n     }\n   ]\n }\n",
+          "--- a/services/ledger-service/src/main/resources/application.properties\n+++ b/services/ledger-service/src/main/resources/application.properties\n@@ -2,6 +2,7 @@\n # Server\n # ===============================\n server.port=8083\n+server.address=${SERVER_ADDRESS:127.0.0.1}\n spring.application.name=ledger-service\n \n # ===============================\n"
+        ],
+        "helpers": [],
+        "after": {
+          "state": "protected",
+          "port": 8483,
+          "group": "X25519MLKEM768"
+        }
+      }
+    },
+    {
+      "id": "loan-service:8084",
+      "service": "loan-service",
+      "port": 8084,
+      "protocol": "http",
+      "routes": [
+        "POST /loans",
+        "GET /loans/{id}",
+        "GET /loans/{id}/payments",
+        "POST /loans/{id}/payments",
+        "POST /loans/{id}/payoff-quotes",
+        "GET /loans/{id}/schedule"
+      ],
+      "problem": "HTTP endpoint without TLS: loan-service:8084",
+      "severity": "critical",
+      "fix": {
+        "title": "Put a quantum-safe TLS gateway in front of loan-service:8084 (port 8484)",
+        "why": "loan-service:8084 has no encryption and other machines can reach it. The gateway accepts only TLS 1.3 with X25519MLKEM768 and passes requests to the service on this machine.",
+        "breaks": "Clients must use https:// on port 8484 and support TLS 1.3 with X25519MLKEM768. Older browsers, OpenSSL before 3.5 and older Java versions are refused (Java needs JDK 27, or JDK 25 from update 25.0.5). The gateway encrypts; it does not check who the caller is. Works only together with the change that moves the service to loopback; both are applied or neither.",
+        "diffs": [
+          "--- a/pqc/gateway.json\n+++ b/pqc/gateway.json\n@@ -18,6 +18,13 @@\n       \"upstream\": \"http://127.0.0.1:8083\",\n       \"allow_classical\": false,\n       \"block_paths\": []\n+    },\n+    {\n+      \"endpoint_id\": \"loan-service:8084\",\n+      \"listen\": \"0.0.0.0:8484\",\n+      \"upstream\": \"http://127.0.0.1:8084\",\n+      \"allow_classical\": false,\n+      \"block_paths\": []\n     }\n   ]\n }\n",
+          "--- a/services/loan-service/src/main/resources/application.properties\n+++ b/services/loan-service/src/main/resources/application.properties\n@@ -2,6 +2,7 @@\n # Server\n # ===============================\n server.port=8084\n+server.address=${SERVER_ADDRESS:127.0.0.1}\n spring.application.name=loan-service\n \n # ===============================\n"
+        ],
+        "helpers": [],
+        "after": {
+          "state": "protected",
+          "port": 8484,
+          "group": "X25519MLKEM768"
+        }
+      }
+    },
+    {
+      "id": "postgres:5434",
+      "service": "postgres",
+      "port": 5434,
+      "protocol": "postgres",
+      "routes": [],
+      "problem": "PostgreSQL port without TLS: postgres:5434",
+      "severity": "critical",
+      "fix": {
+        "title": "Publish port 5434 of postgres on 127.0.0.1 only",
+        "why": "This does not encrypt anything, but other machines can no longer reach the unprotected port.",
+        "breaks": "Other machines can't connect to this port directly any more. Containers in the same compose network are not affected.",
+        "diffs": [
+          "--- a/infra/docker-compose.yml\n+++ b/infra/docker-compose.yml\n@@ -10,7 +10,7 @@\n       POSTGRES_PASSWORD: app\n       POSTGRES_DB: payments\n     ports:\n-      - \"${DB_PORT:-5434}:5432\"\n+      - \"127.0.0.1:${DB_PORT:-5434}:5432\"\n     volumes:\n       - payment-pgdata:/var/lib/postgresql/data\n       # One database per service. Runs only when the volume is empty; on an older volume run once:\n"
+        ],
+        "helpers": [],
+        "after": {
+          "state": "closed",
+          "port": 5434,
+          "group": null
+        }
+      }
+    },
+    {
+      "id": "payment-processor:8082",
+      "service": "payment-processor",
+      "port": 8082,
+      "protocol": "http",
+      "routes": [
+        "GET /internal/reconciliation/stuck-sagas"
+      ],
+      "problem": "HTTP endpoint without TLS: payment-processor:8082",
+      "severity": "critical",
+      "fix": {
+        "title": "Let payment-processor listen on 127.0.0.1 only (port 8082)",
+        "why": "Every route here is internal, so no gateway should publish it. Other machines don't need the port.",
+        "breaks": "Services on other machines that call this port directly stop working. In a container, loopback is only the container itself: set SERVER_ADDRESS=0.0.0.0 there and publish the port on 127.0.0.1 only.",
+        "diffs": [
+          "--- a/services/payment-processor/src/main/resources/application.properties\n+++ b/services/payment-processor/src/main/resources/application.properties\n@@ -2,6 +2,7 @@\n # Server\n # ===============================\n server.port=8082\n+server.address=${SERVER_ADDRESS:127.0.0.1}\n spring.application.name=payment-processor\n \n # ===============================\n"
+        ],
+        "helpers": [],
+        "after": {
+          "state": "closed",
+          "port": 8082,
+          "group": null
+        }
+      }
+    },
+    {
+      "id": "kafka-ui:8085",
+      "service": "kafka-ui",
+      "port": 8085,
+      "protocol": "http",
+      "routes": [],
+      "problem": "HTTP endpoint without TLS: kafka-ui:8085",
+      "severity": "critical",
+      "fix": {
+        "title": "Publish port 8085 of kafka-ui on 127.0.0.1 only",
+        "why": "This is an admin tool. Behind a public gateway it would be encrypted, but still open to everyone who can reach it. It only needs to be reachable on this machine (from elsewhere, use an SSH tunnel).",
+        "breaks": "Other machines can't connect to this port directly any more. Containers in the same compose network are not affected.",
+        "diffs": [
+          "--- a/infra/docker-compose.yml\n+++ b/infra/docker-compose.yml\n@@ -59,7 +59,7 @@\n       kafka:\n         condition: service_healthy\n     ports:\n-      - \"${KAFKA_UI_PORT:-8085}:8080\"\n+      - \"127.0.0.1:${KAFKA_UI_PORT:-8085}:8080\"\n     environment:\n       KAFKA_CLUSTERS_0_NAME: local\n       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092\n"
+        ],
+        "helpers": [],
+        "after": {
+          "state": "closed",
+          "port": 8085,
+          "group": null
+        }
+      }
+    },
+    {
+      "id": "kafka:9095",
+      "service": "kafka",
+      "port": 9095,
+      "protocol": "kafka",
+      "routes": [],
+      "problem": "Kafka listener without TLS: kafka:9095",
+      "severity": "critical",
+      "fix": {
+        "title": "Publish port 9095 of kafka on 127.0.0.1 only",
+        "why": "This does not encrypt anything, but other machines can no longer reach the unprotected port.",
+        "breaks": "Other machines can't connect to this port directly any more. Containers in the same compose network are not affected.",
+        "diffs": [
+          "--- a/infra/docker-compose.yml\n+++ b/infra/docker-compose.yml\n@@ -30,7 +30,7 @@\n     image: apache/kafka:3.9.2\n     container_name: payment-kafka\n     ports:\n-      - \"${KAFKA_PORT:-9095}:9095\"\n+      - \"127.0.0.1:${KAFKA_PORT:-9095}:9095\"\n     environment:\n       CLUSTER_ID: cGF5bWVudC1wbGF0Zm9ybQ   # any base64-encoded 16 bytes; fixed so restarts keep the same cluster\n       KAFKA_NODE_ID: 1\n"
+        ],
+        "helpers": [],
+        "after": {
+          "state": "closed",
+          "port": 9095,
+          "group": null
+        }
+      }
+    }
+  ],
+  "manual": [
+    {
+      "title": "Encrypt Kafka traffic",
+      "why": "Brokers and clients exchange messages in plaintext or with a classical key exchange. pqgate only forwards HTTP, so it can't protect this.",
+      "steps": [
+        "Where: infra/docker-compose.yml:33, services/ledger-service/src/main/resources/application.properties:21, services/loan-service/src/main/resources/application.properties:18, services/payment-api/src/main/resources/application.properties:22, services/payment-processor/src/main/resources/application.properties:25",
+        "Until this is done, keep the brokers on loopback or a private network.",
+        "Add a second listener with protocol SSL (or SASL_SSL) to the broker, with ssl.enabled.protocols=TLSv1.3.",
+        "Kafka uses the TLS of its JDK. Hybrid key exchange needs JDK 27, or JDK 25 from update 25.0.5, on the broker and on every client. Check which Java versions your Kafka release supports.",
+        "Move clients to security.protocol=SSL, then remove the PLAINTEXT listener.",
+        "To refuse classical clients, start the broker with -Djdk.tls.namedGroups=X25519MLKEM768.",
+        "If the JDK can't change yet, plain TLS 1.3 is still a real gain: it stops reading today, not recording for later."
+      ]
+    },
+    {
+      "title": "Encrypt PostgreSQL connections",
+      "why": "Queries, results and passwords cross the connection in plaintext or with a classical key exchange. pqgate only forwards HTTP, so it can't protect this.",
+      "steps": [
+        "Where: infra/docker-compose.yml:13, services/ledger-service/src/main/resources/application.properties:10, services/loan-service/src/main/resources/application.properties:11, services/payment-api/src/main/resources/application.properties:10, services/payment-processor/src/main/resources/application.properties:10",
+        "Until this is done, keep the database on loopback or a private network.",
+        "On the server set ssl=on, ssl_min_protocol_version='TLSv1.3' and a certificate.",
+        "Hybrid key exchange needs PostgreSQL 18 or newer built with OpenSSL 3.5 or newer. There, set ssl_groups='X25519MLKEM768' (add ':X25519' while older clients remain).",
+        "In pg_hba.conf use hostssl instead of host for remote addresses.",
+        "In the JDBC URL set sslmode=verify-full and sslrootcert. The driver uses the TLS of the JDK, so the client also needs JDK 27, or JDK 25 from update 25.0.5.",
+        "Check a real connection: SELECT ssl, version, cipher FROM pg_stat_ssl. It does not show the group, so probe the port as well."
+      ]
+    },
+    {
+      "title": "Move to a Java version with post-quantum TLS",
+      "why": "TLS made by this Java version always uses a classical key exchange: outgoing calls, Kafka and JDBC included. The gateway only protects incoming HTTP.",
+      "steps": [
+        "Where: pom.xml:22",
+        "To stay on an LTS release, move to JDK 25, update 25.0.5 or newer. Since that update it prefers X25519MLKEM768 by default. Earlier 25 updates don't have it.",
+        "JDK 27 has it from the start (JEP 527), but is not an LTS release. JDK 26 is not enough.",
+        "Check that your Spring Boot, Kafka client and build plugins support the version you choose.",
+        "After the change, check a real connection with the live probe. The version number alone proves nothing."
+      ]
+    },
+    {
+      "title": "Encrypt calls between services",
+      "why": "These calls use http://. On one machine they never touch the network, but they become readable as soon as a service moves to another host.",
+      "steps": [
+        "Where: services/ledger-service/src/main/resources/application.properties:54, services/ledger-service/src/main/resources/application.properties:55, services/loan-service/src/main/resources/application.properties:49, services/payment-processor/src/main/resources/application.properties:73",
+        "Calls to localhost can stay as they are while both services run on the same machine.",
+        "For calls to another machine, use the https:// address of a gateway in front of the called service.",
+        "The caller needs hybrid TLS as well. A Java client on JDK 21 has none, so pqgate would refuse it. Move the caller to JDK 27, or JDK 25 from update 25.0.5, or set allow_classical for that route until then.",
+        "Internal paths are blocked on the public gateway routes. Give internal callers a route of their own on a private address."
+      ]
+    }
+  ],
+  "alerts": {
+    "loosened": [
+      "[HIGH] ledger-service:8083 (192.0.2.2:8483) still accepts clients without quantum-safe key exchange. classical-only clients are still accepted with TLSv1.3",
+      "[HIGH] loan-service:8084 (192.0.2.2:8484) still accepts clients without quantum-safe key exchange. classical-only clients are still accepted with TLSv1.3",
+      "[HIGH] payment-api:8081 (192.0.2.2:8481) still accepts clients without quantum-safe key exchange. classical-only clients are still accepted with TLSv1.3"
+    ],
+    "stopped": [
+      "[HIGH] ledger-service:8083 (192.0.2.2:8483) does not accept connections. [Errno 111] Connection refused",
+      "[HIGH] loan-service:8084 (192.0.2.2:8484) does not accept connections. [Errno 111] Connection refused",
+      "[HIGH] payment-api:8081 (192.0.2.2:8481) does not accept connections. [Errno 111] Connection refused"
+    ]
+  }
+}

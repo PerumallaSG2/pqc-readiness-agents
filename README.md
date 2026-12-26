@@ -1,5 +1,8 @@
 # PQC Readiness Agents
 
+**[See it in the browser](https://perumallasg2.github.io/pqc-readiness-agents/)**: why recorded traffic matters, which
+handshakes get through, and a replay of the run below. ([How the page is made](web))
+
 Three agents that take a service from "readable today, or recordable for a future quantum computer" to quantum-safe TLS,
 and keep checking that it stays that way.
 
@@ -27,14 +30,15 @@ September 2026) and in the 25.0.5 update, so a service on Java 21 can't do it by
 
 ## Result on a real project
 
-Run against my [event-driven payment platform](https://github.com/PerumallaSG2/event-driven-payment-platform)
-(3 Spring Boot services, Kafka, PostgreSQL; Java 21):
+Run on December 26, 2026 against my
+[event-driven payment platform](https://github.com/PerumallaSG2/event-driven-payment-platform) at commit `9902f0a`
+(4 Spring Boot services, Kafka, PostgreSQL; Java 21):
 
 | | Before | After |
 |---|---:|---:|
-| Critical problems | 6 | 0 |
-| Ports open to other machines without encryption | 6 | 0 |
-| Public HTTP services with quantum-safe TLS only | 0 of 2 | 2 of 2 |
+| Critical problems | 7 | 0 |
+| Ports open to other machines without encryption | 7 | 0 |
+| Public HTTP services with quantum-safe TLS only | 0 of 3 | 3 of 3 |
 
 The live checks used small stand-in services on the real ports, not the Spring services themselves. A client with
 X25519MLKEM768 got through. Clients offering only X25519 or P-256 were refused. After loosening the gateway on purpose,
@@ -55,7 +59,7 @@ pqc-agents run ../my-service            # scan and plan, changes nothing
 pqc-agents approve <run> --all          # or --ids <id> <id>; changes a copy in runs/<run>/fixed/my-service
 ```
 
-Start your services from the changed copy (or `python examples/stub_services.py 127.0.0.1 8081 8083` as stand-ins),
+Start your services from the changed copy (or `python examples/stub_services.py 127.0.0.1 8081 8083 8084` as stand-ins),
 then the gateway as described in `pqc/START-GATEWAY.md` in the copy, and check the result:
 
 ```bash
