@@ -56,7 +56,7 @@ def prometheus(status: Status) -> str:
     metric(
         "pqc_endpoint_state",
         "gauge",
-        "1 for the state seen in the last check, 0 for the others.",
+        "1 for the state seen in the last check, 0 for the others. Unknown: open or not checkable, nothing proven.",
         [
             ({"endpoint": e.result.endpoint_id, "state": s.value}, int(e.result.state is s))
             for e in ends
@@ -145,6 +145,8 @@ def html(status: Status) -> str:
             "<p>Protected means that hybrid key exchange was used and a classical-only client was refused. It does not "
             "cover certificates, which are still classical if they show RSA or ECDSA. No tool can see whether someone "
             "is recording traffic.</p>"
+            "<p>Unknown means that the port accepts connections, but the answers prove nothing. Down means that nothing "
+            "accepts connections there.</p>"
         ),
     ]
     return (
@@ -159,12 +161,12 @@ def _endpoint_row(item: EndpointStatus) -> list[str]:
     result = item.result
     detail = result.detail
     if item.failures:
-        detail = f"{detail} Failed checks in a row: {item.failures}.".strip()
+        detail = f"{detail} Checks in a row without a usable answer: {item.failures}.".strip()
     return [
         escape(result.endpoint_id),
         escape(f"{result.host}:{result.port}"),
         _mark(item.ok, "OK", "Problem"),
-        result.state.value if item.known else "unknown",
+        result.state.value if item.known else "not checked",
         escape(" or ".join(sorted(s.value for s in item.expected))),
         escape(result.group or "none seen"),
         escape(result.certificate_algorithm or "none seen"),

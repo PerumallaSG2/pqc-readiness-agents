@@ -101,6 +101,9 @@ def _doubt(
     if not files and live in (CONFIGURED, NOT_CHECKED, TlsState.DOWN):
         return "No file shows this problem, and the rescan has no answer from this endpoint."
 
+    if live == TlsState.UNKNOWN:
+        return "The endpoint accepts connections, but the live check could not prove its state."
+
     if finding.risk in (Risk.PLAINTEXT, Risk.HARVEST_NOW) and live in (
         TlsState.PLAINTEXT,
         TlsState.CLASSICAL,
@@ -155,5 +158,6 @@ def lowered(before: ScanReport, after: ScanReport) -> int:
     """Findings that are still there but matter less now, e.g. because the port was closed to other machines."""
     old = {f.id: f.severity for f in before.findings}
     return sum(
-        f.id in old and _SEVERITY_ORDER[f.severity] > _SEVERITY_ORDER[old[f.id]] for f in unique(after.findings)
+        f.id in old and _SEVERITY_ORDER[f.severity] > _SEVERITY_ORDER[old[f.id]]
+        for f in unique(after.findings)
     )

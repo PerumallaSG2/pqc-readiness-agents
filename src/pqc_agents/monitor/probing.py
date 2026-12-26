@@ -110,7 +110,8 @@ def _probe_one(probe: Probe, endpoint: Endpoint) -> Checked:
 
 
 def _broken(endpoint: Endpoint, detail: str) -> Checked:
+    # Not DOWN: that would be good news for a port that should be closed.
     result = ProbeResult(
-        endpoint_id=endpoint.id, host=endpoint.host, port=endpoint.port, state=TlsState.DOWN, detail=detail
+        endpoint_id=endpoint.id, host=endpoint.host, port=endpoint.port, state=TlsState.UNKNOWN, detail=detail
     )
     return Checked(result, 0.0, failed=True)

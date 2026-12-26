@@ -144,8 +144,8 @@ class GatewayWatch:
                 _alert(
                     SOURCE,
                     Severity.INFO,
-                    TlsState.DOWN,
-                    TlsState.PROTECTED,
+                    TlsState.UNKNOWN,
+                    TlsState.UNKNOWN,
                     "Gateway metrics can be read again.",
                     at,
                 )
@@ -199,7 +199,7 @@ class GatewayWatch:
         state = states.get(endpoint)
         if state is None:
             message += " This monitor does not probe that endpoint, so its state is unknown."
-        return _alert(endpoint, Severity.MEDIUM, state, state or TlsState.DOWN, message, at)
+        return _alert(endpoint, Severity.MEDIUM, state, state or TlsState.UNKNOWN, message, at)
 
     def _unreadable(self, at: datetime, error: Exception) -> list[Alert]:
         self.traffic = {}
@@ -208,7 +208,7 @@ class GatewayWatch:
         if not self._due(SOURCE, at):
             return []
         message = f"Gateway metrics can't be read ({self.error}). Refused and accepted clients are not being counted."
-        return [_alert(SOURCE, Severity.MEDIUM, None, TlsState.DOWN, message, at)]
+        return [_alert(SOURCE, Severity.MEDIUM, None, TlsState.UNKNOWN, message, at)]
 
     def _due(self, problem: str, at: datetime) -> bool:
         last = self.state.last_alert_at.get(problem)

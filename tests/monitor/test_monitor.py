@@ -1,6 +1,7 @@
 import io
 import json
 import logging
+import socket
 import threading
 import time
 import urllib.error
@@ -15,6 +16,7 @@ from pqc_agents.models import Endpoint, Exposure, GatewayRoute, ProbeResult, Pro
 from pqc_agents.monitor import ConsoleSink, JsonlSink, Monitor, WebhookSink, after_conversion
 
 P, F, C, T, D = TlsState.PROTECTED, TlsState.FALLBACK, TlsState.CLASSICAL, TlsState.PLAINTEXT, TlsState.DOWN
+U = TlsState.UNKNOWN
 
 
 class World:
@@ -126,25 +128,75 @@ def test_reminder():
     assert world.check(monitor, minutes=59) == []
 
 
-def test_port_expected_to_be_closed():
+@pytest.mark.parametrize("state", [U, T, C, F, P])
+def test_open_port_that_should_be_closed(state):
+    world = World(a=D)
+    monitor = world.monitor(expected={"a": {D}}, failures_before_down=5)
+    assert world.check(monitor) == world.check(monitor) == []
+    assert monitor.status().endpoints[0].ok
+    (alert,) = world.check(monitor, a=state)  # at once, also for UNKNOWN
+    assert (alert.severity, alert.previous, alert.current) == (Severity.HIGH, D, state)
+    assert "this port should be closed to other machines but accepts connections" in alert.message
+    assert not monitor.status().endpoints[0].ok
+    assert "1 of 1 endpoints need attention" in get_page(monitor)
+    assert world.check(monitor) == []
+    assert brief(world.check(monitor, a=D)) == [(Severity.INFO, state, D)]
+
+
+def test_real_open_port_with_an_unrecognised_answer():
+    def probe(endpoint_id, host, port):
+        socket.create_connection((host, port), timeout=1).close()
+        return ProbeResult(
+            endpoint_id=endpoint_id, host=host, port=port, state=U, detail="open, no known protocol"
+        )
+
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        end = endpoint("redis", server.getsockname()[1])
+        monitor = Monitor([end], probe, expected={"redis": {D}})
+        (alert,) = monitor.check_once()[1]
+    assert alert.severity is Severity.HIGH
+    assert "could not be recognised" in alert.message
+
+
+def test_unknown_on_a_gateway_needs_repeats_and_is_never_ok():
+    world = World(a=P)
+    monitor = world.monitor(failures_before_down=3)
+    world.check(monitor)
+    assert world.check(monitor, a=U) == []
+    assert not monitor.status().endpoints[0].ok  # no alert yet, but not shown as fine either
+    assert world.check(monitor) == []
+    assert brief(world.check(monitor)) == [(Severity.HIGH, P, U)]
+    assert [world.check(monitor, a=s) for s in (D, U, D)] == [[]] * 3  # still the same problem
+    assert brief(world.check(monitor, a=C)) == [(Severity.CRITICAL, D, C)]
+
+
+def test_unknown_and_down_count_together():
+    world = World(a=P)
+    monitor = world.monitor()
+    world.check(monitor)
+    assert world.check(monitor, a=D) == []
+    assert brief(world.check(monitor, a=U)) == [(Severity.HIGH, P, U)]
+
+
+def test_failed_check_does_not_hide_a_port_that_opens():
     world = World(a=D)
     monitor = world.monitor(expected={"a": {D}})
-    assert world.check(monitor) == world.check(monitor) == []
-    (alert,) = world.check(monitor, a=T)
-    assert alert.severity is Severity.CRITICAL
-    assert "should be closed" in alert.message
-    assert brief(world.check(monitor, a=D)) == [(Severity.INFO, T, D)]
+    world.check(monitor)
+    assert world.check(monitor, a=OSError("boom")) == []
+    assert "could not be checked" in world.check(monitor)[0].message
+    assert "accepts connections" in world.check(monitor, a=U)[0].message
 
 
 def test_broken_probe_is_never_good_news():
     world = World(a=OSError("boom"), b=P)
     monitor = world.monitor(expected={"a": {D}})
     results, _ = monitor.check_once()
-    assert [r.state for r in results] == [D, P]
+    assert [r.state for r in results] == [U, P]
     (alert,) = world.check(monitor)
     assert "could not be checked" in alert.message
     assert "boom" in alert.message
-    assert "unknown" in get_page(monitor)
+    assert "<td>not checked</td>" in get_page(monitor)
+    assert not monitor.status().endpoints[0].ok
 
 
 def test_stuck_probe_does_not_freeze_the_check():
@@ -162,7 +214,7 @@ def test_stuck_probe_does_not_freeze_the_check():
     first, _ = monitor.check_once()
     second, alerts = monitor.check_once()
     assert time.monotonic() - start < 2
-    assert [r.state for r in first] == [r.state for r in second] == [D, P]
+    assert [r.state for r in first] == [r.state for r in second] == [U, P]
     assert calls.count("stuck") == 1  # not started again while it hangs
     assert [a.endpoint_id for a in alerts] == ["stuck"]
     release.set()
@@ -192,6 +244,8 @@ def test_wrong_setup_is_refused():
         Monitor([endpoint("a"), endpoint("a")])
     with pytest.raises(ValueError, match="unknown endpoints"):
         Monitor([endpoint("a")], expected={"b": {D}})
+    with pytest.raises(ValueError, match="proves nothing"):
+        Monitor([endpoint("a")], expected={"a": {P, U}})
     for url in ("file:///etc/passwd", "ftp://x/y", "nonsense"):
         with pytest.raises(ValueError, match="http"):
             WebhookSink(url)
@@ -494,7 +548,7 @@ def get_page(monitor):
 
 
 def test_metrics_and_health():
-    world = World(**{'a"\\': T, "b": P})
+    world = World(**{'a"\\': T, "b": P, "c": U})
     monitor = world.monitor()
     with served(monitor) as url:
         assert get(url + "/healthz")[0] == 503
@@ -504,6 +558,8 @@ def test_metrics_and_health():
         assert 'pqc_endpoint_state{endpoint="a\\"\\\\",state="plaintext"} 1' in text
         assert 'pqc_endpoint_state{endpoint="b",state="protected"} 1' in text
         assert 'pqc_endpoint_state{endpoint="b",state="down"} 0' in text
+        assert 'pqc_endpoint_state{endpoint="c",state="unknown"} 1' in text
+        assert 'pqc_endpoint_expected{endpoint="c"} 0' in text
         assert 'pqc_alerts_total{severity="critical"} 1' in text
         assert f"pqc_last_check_timestamp_seconds {world.time.timestamp()!r}" in text
         assert 'pqc_probe_duration_seconds{endpoint="b"} ' in text

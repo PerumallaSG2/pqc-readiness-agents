@@ -118,6 +118,32 @@ def test_a_way_around_the_gateway_is_not_protected(tmp_path):
     assert [f["id"] for f in data["findings"]["unconfirmed"]] == ["http-1"]
 
 
+@pytest.mark.parametrize("port", [8443, 8081], ids=["gateway", "original port"])
+def test_unknown_is_never_protected_or_fixed(tmp_path, port):
+    probes = [
+        probe(TlsState.PROTECTED, 8443),
+        probe(TlsState.UNKNOWN, port, "10.0.0.5", detail="odd | answer"),
+    ]
+    before = scan([finding(), finding("rsa-1", risk=Risk.FORGEABLE)])
+    result = outcome(applied(ids=["http-1", "rsa-1"]))
+    md, data = run(tmp_path, before, result, scan(probes=probes))
+    assert data["endpoints"][0]["after"] == "unknown"
+    assert data["summary"]["endpoints"]["after"] | {"unknown": 0} == dict.fromkeys(
+        data["summary"]["endpoints"]["after"], 0
+    )
+    assert data["findings"]["fixed"] == []
+    assert {f["id"] for f in data["findings"]["unconfirmed"]} == {"http-1", "rsa-1"}
+    assert "| unknown | 0 | 1 |" in md
+    assert "nothing proven: odd \\| answer" in md
+    assert "Unknown: the port accepts connections" in md
+
+
+def test_unknown_does_not_hide_a_bad_gateway(tmp_path):
+    probes = [probe(TlsState.CLASSICAL, 8443), probe(TlsState.UNKNOWN, host="10.0.0.5")]
+    _, data = run(tmp_path, scan(), outcome(applied()), scan(probes=probes))
+    assert data["endpoints"][0]["after"] == "classical"
+
+
 def test_gateway_port_listed_under_another_id_is_the_same_endpoint(tmp_path):
     after = scan(
         endpoints=[endpoint(), endpoint("gateway:8443", 8443)],

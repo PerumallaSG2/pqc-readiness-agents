@@ -58,6 +58,8 @@ class Monitor:
             raise ValueError(f"expected states for unknown endpoints: {', '.join(sorted(unknown))}")
         if failures_before_down < 1:
             raise ValueError("failures_before_down must be at least 1")
+        if any(TlsState.UNKNOWN in states for states in (expected or {}).values()):
+            raise ValueError("unknown can't be an expected state, because it proves nothing")
         self._expected = {i: frozenset((expected or {}).get(i, {TlsState.PROTECTED})) for i in ids}
         self._probe = probe
         self._sinks = list(sinks)

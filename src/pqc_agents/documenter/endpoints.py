@@ -22,11 +22,12 @@ CONFIGURED = "configured, not verified live"
 NOT_CHECKED = "not checked live"
 STATUSES = [*(s.value for s in TlsState), CONFIGURED, NOT_CHECKED]
 
-# Least safe first. DOWN says nothing about safety, so it only counts when there is nothing else.
+# Least safe first. UNKNOWN comes before PROTECTED, so an unproven answer is never hidden by a good one. DOWN says nothing about safety, so it only counts when there is nothing else.
 _WORST_FIRST = [
     TlsState.PLAINTEXT,
     TlsState.CLASSICAL,
     TlsState.FALLBACK,
+    TlsState.UNKNOWN,
     TlsState.PROTECTED,
     TlsState.DOWN,
 ]
@@ -103,14 +104,14 @@ def _judge_gateway(change: EndpointChange, probes: list[ProbeResult]) -> None:
     change.probe = through_gateway
     change.after = through_gateway.state.value if through_gateway else CONFIGURED
     if exposed:
-        change.after = exposed.state.value
-        change.probe = exposed
+        change.probe = _worst([exposed, *([through_gateway] if through_gateway else [])])
+        change.after = change.probe.state.value
         change.notes.append(
-            f"The original port still answers on {exposed.host}:{exposed.port}, so traffic can go around the gateway."
+            f"The original port still accepts connections on {exposed.host}:{exposed.port}, so traffic can go around the gateway."
         )
     elif around:
         change.notes.append(
-            f"The original port still answers on loopback ({around[0].host}:{around[0].port}). That is how the "
+            f"The original port still accepts connections on loopback ({around[0].host}:{around[0].port}). That is how the "
             "gateway reaches it. This check does not show whether other machines can reach it too."
         )
     if change.route.allow_classical:

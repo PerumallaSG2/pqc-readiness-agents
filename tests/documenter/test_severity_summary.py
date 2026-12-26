@@ -5,8 +5,15 @@ from pqc_agents.models import Finding, RemediationResult, Risk, ScanReport, Seve
 
 
 def report(severity):
-    finding = Finding(id="f1", rule="http-plaintext", title="t", risk=Risk.PLAINTEXT, severity=severity, why="w",
-                      recommendation="r")
+    finding = Finding(
+        id="f1",
+        rule="http-plaintext",
+        title="t",
+        risk=Risk.PLAINTEXT,
+        severity=severity,
+        why="w",
+        recommendation="r",
+    )
     return ScanReport(target="/x", findings=[finding], files_scanned=1)
 
 

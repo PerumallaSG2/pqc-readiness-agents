@@ -135,7 +135,8 @@ def _endpoints(endpoints: list[EndpointChange]) -> str:
     text += (
         "\n\nProtected: hybrid key exchange is used and classical-only clients are refused. Fallback: hybrid works, but "
         "classical-only clients still get in. Classical: TLS without post-quantum key exchange. Plaintext: no "
-        "encryption. Down: no answer."
+        "encryption. Unknown: the port accepts connections, but the answers prove none of these, so it does not count as "
+        "protected. Down: nothing accepts connections."
     )
     if any(e.after == CONFIGURED for e in endpoints):
         text += (
@@ -153,6 +154,8 @@ def _proof(change: EndpointChange) -> str:
             parts[-1] += f", key exchange {inline(probe.group)}"
         if probe.state is TlsState.PROTECTED:
             parts[-1] += ", classical-only client refused"
+        elif probe.state is TlsState.UNKNOWN:
+            parts[-1] += f", nothing proven{f': {inline(probe.detail)}' if probe.detail else ''}"
         elif probe.classical_group:
             parts[-1] += f", classical-only client accepted with {inline(probe.classical_group)}"
         if probe.certificate_algorithm:
