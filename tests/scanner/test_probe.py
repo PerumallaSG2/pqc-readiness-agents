@@ -161,7 +161,8 @@ def test_every_classical_way_in_is_noticed(make_cert):
     specs |= {
         f"TLS 1.2 {c}": {
             "ecdhCurve": f"{hybrid}:{c}",
-            "ciphers": "ECDHE-RSA-AES128-SHA256:TLS_AES_128_GCM_SHA256",
+            # Level 0, because newer Node versions refuse the smallest curves otherwise.
+            "ciphers": "ECDHE-RSA-AES128-SHA256:TLS_AES_128_GCM_SHA256:@SECLEVEL=0",
         }
         for c in old_curves
     }
