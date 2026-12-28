@@ -99,6 +99,15 @@ instruct the model can spoil a note, but can't hide a finding or change a fix.
 - The gateway handles HTTP only. It adds no authentication.
 - Source code rules cover Java. Config checks cover Spring, Docker Compose, nginx, sshd and PEM files.
 
+## Running the gateway for real
+
+It checks the certificates of the services behind it (mutual TLS), picks up a renewed certificate without a restart, and
+drains before it stops, so two of them behind a load balancer can be replaced without losing a request.
+[Settings and metrics](gateway/README.md).
+
+Every [release](https://github.com/PerumallaSG2/pqc-readiness-agents/releases) has binaries for Linux and macOS, a list
+of their contents (SBOM) and a signed statement of where they were built. [How to check it](SECURITY.md).
+
 ## Tests
 
 ```bash

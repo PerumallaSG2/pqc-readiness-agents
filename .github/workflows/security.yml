@@ -1,0 +1,61 @@
+name: Security
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "41 5 * * 2" # new vulnerabilities appear without a commit
+permissions:
+  contents: read
+jobs:
+  dependencies:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: gateway/go.mod
+          cache: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Gateway
+        if: always()
+        working-directory: gateway
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - name: Agents
+        if: always()
+        run: |
+          python -m venv /tmp/app && /tmp/app/bin/pip install -q .
+          pip install -q pip-audit
+          pip-audit --path "$(/tmp/app/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" --skip-editable
+      - name: Page
+        if: always()
+        working-directory: web
+        run: npm audit --audit-level=high
+  code:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, go, javascript-typescript, actions]
+    steps:
+      - uses: actions/checkout@v7
+      - if: matrix.language == 'go'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: gateway/go.mod
+          cache: false
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.language == 'go' && 'autobuild' || 'none' }}
+      - uses: github/codeql-action/analyze@v4

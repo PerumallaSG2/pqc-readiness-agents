@@ -61,8 +61,18 @@ func TestConfigIsChecked(t *testing.T) {
 			t.Errorf("%s: want an error with %q, got %v", r, want, err)
 		}
 	}
-	if err := parse(good, `,"admin_listen":"nope"`); err == nil {
-		t.Error("bad admin_listen was accepted")
+	for extra, want := range map[string]string{
+		`,"admin_listen":"nope"`:                          "admin_listen",
+		`,"drain_seconds":-1`:                             "drain_seconds",
+		`,"upstream_tls":{}`:                              "ca_file is required",
+		`,"upstream_tls":{"ca_file":"a","cert_file":"b"}`: "belong together",
+	} {
+		if err := parse(good, extra); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: want an error with %q, got %v", extra, want, err)
+		}
+	}
+	if err := parse(good, `,"drain_seconds":5,"upstream_tls":{"ca_file":"a","cert_file":"b","key_file":"c"}`); err != nil {
+		t.Error(err)
 	}
 	if _, err := parseConfig(strings.NewReader(`{"cert_file":"c","key_file":"k","routes":[` + good + `]} {}`)); err == nil {
 		t.Error("trailing data was accepted")

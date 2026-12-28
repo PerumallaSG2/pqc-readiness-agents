@@ -92,7 +92,10 @@ func freeAddr(t *testing.T) string {
 	return ln.Addr().String()
 }
 
-func startGateway(t *testing.T, r route) *testGateway {
+func startGateway(t *testing.T, r route) *testGateway { return startGatewayWith(t, r, config{}) }
+
+// startGatewayWith takes the drain time and the upstream TLS settings from cfg.
+func startGatewayWith(t *testing.T, r route, extra config) *testGateway {
 	t.Helper()
 	certFile, keyFile := writeCert(t, t.TempDir(), "first")
 	certs, err := newCertStore(certFile, keyFile)
@@ -100,12 +103,17 @@ func startGateway(t *testing.T, r route) *testGateway {
 		t.Fatal(err)
 	}
 	r.EndpointID, r.Listen = "svc:1", freeAddr(t)
-	cfg := &config{CertFile: certFile, KeyFile: keyFile, AdminListen: freeAddr(t), Routes: []route{r}}
+	cfg := &config{CertFile: certFile, KeyFile: keyFile, AdminListen: freeAddr(t), Routes: []route{r},
+		UpstreamTLS: extra.UpstreamTLS, DrainSeconds: extra.DrainSeconds}
 	if err := cfg.validate(); err != nil {
 		t.Fatal(err)
 	}
+	upstreams, err := newUpstreamClient(cfg.UpstreamTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
 	logs := &syncBuffer{}
-	gw, err := newGateway(cfg, certs, slog.New(slog.NewJSONHandler(logs, nil)))
+	gw, err := newGateway(cfg, certs, upstreams, slog.New(slog.NewJSONHandler(logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}

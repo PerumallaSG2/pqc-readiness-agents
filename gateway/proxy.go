@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -25,9 +26,10 @@ const (
 	statusClientClosed = 499 // nginx's code for "the client left before the answer"
 )
 
-func newRouteServer(r route, tlsConfig *tls.Config, m *metrics, logger *slog.Logger) *http.Server {
+func newRouteServer(r route, tlsConfig *tls.Config, upstreams *upstreamClient, draining *atomic.Bool, m *metrics,
+	logger *slog.Logger) *http.Server {
 	return &http.Server{
-		Handler:           newRouteHandler(r, m, logger),
+		Handler:           newRouteHandler(r, upstreams, draining, m, logger),
 		TLSConfig:         tlsConfig,
 		ReadHeaderTimeout: readHeaderTimeout,
 		ReadTimeout:       readTimeout,
@@ -38,7 +40,7 @@ func newRouteServer(r route, tlsConfig *tls.Config, m *metrics, logger *slog.Log
 	}
 }
 
-func newRouteHandler(r route, m *metrics, logger *slog.Logger) http.Handler {
+func newRouteHandler(r route, upstreams *upstreamClient, draining *atomic.Bool, m *metrics, logger *slog.Logger) http.Handler {
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(r.upstreamURL)
@@ -51,7 +53,7 @@ func newRouteHandler(r route, m *metrics, logger *slog.Logger) http.Handler {
 				pr.Out.Header.Del("Connection")
 			}
 		},
-		Transport: newTransport(r),
+		Transport: newTransport(r, upstreams),
 		ErrorLog:  log.New(io.Discard, "", 0), // ErrorHandler reports what matters
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
 			if errors.Is(req.Context().Err(), context.Canceled) {
@@ -73,6 +75,9 @@ func newRouteHandler(r route, m *metrics, logger *slog.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
 		defer func() { m.request(r.EndpointID, rec.code) }()
+		if draining.Load() {
+			w.Header().Set("Connection", "close") // the client's next request goes to another gateway; HTTP/2 gets a GOAWAY
+		}
 		switch {
 		case req.Method == http.MethodConnect:
 			http.Error(rec, "CONNECT is not supported", http.StatusMethodNotAllowed)
@@ -84,7 +89,7 @@ func newRouteHandler(r route, m *metrics, logger *slog.Logger) http.Handler {
 	})
 }
 
-func newTransport(r route) *http.Transport {
+func newTransport(r route, upstreams *upstreamClient) *http.Transport {
 	t := &http.Transport{
 		Proxy:                 nil, // never send upstream traffic through HTTP_PROXY
 		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -94,7 +99,12 @@ func newTransport(r route) *http.Transport {
 		MaxIdleConnsPerHost:   64,
 		DisableCompression:    true, // pass bodies through unchanged
 	}
-	if r.upstreamURL.Scheme == "https" && isLoopbackHost(r.upstreamURL.Hostname()) {
+	if r.upstreamURL.Scheme != "https" {
+		return t
+	}
+	if upstreams != nil {
+		t.TLSClientConfig = upstreams.tlsConfig()
+	} else if isLoopbackHost(r.upstreamURL.Hostname()) {
 		// The service's certificate names its public host, not 127.0.0.1. This hop never leaves the machine, where
 		// plain HTTP is accepted as well. An https upstream on another machine is always verified.
 		t.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
