@@ -34,7 +34,17 @@ The config is JSON only. Certificate paths start at the config file's folder. Un
 | `block_paths` | Path prefixes that answer 404. Encoded, doubled and dotted spellings are covered. |
 | `allow_remote_plaintext_upstream` | Allow `http://` to another machine. Off, because that traffic would be unencrypted. |
 
-`SIGHUP` loads a renewed certificate. `SIGTERM` lets open requests finish for up to 15 seconds.
+Three settings for the whole gateway are optional:
+
+| Field | Meaning |
+| --- | --- |
+| `upstream_tls.ca_file` | For `https://` upstreams with a private CA. The gateway then checks the service's certificate and accepts only X25519MLKEM768 on that hop too. |
+| `upstream_tls.cert_file`, `key_file` | The certificate the gateway shows to the services (mutual TLS). |
+| `drain_seconds` | After `SIGTERM`, `/healthz` answers 503 for this long while requests still work, so a load balancer can move clients to another gateway. |
+
+A renewed certificate is picked up within 10 seconds, or at once with `SIGHUP`. If the new files don't work, the old
+certificate stays in use and the log says so. After draining, open requests get up to 15 seconds to finish.
+`pqgate -healthcheck -config gateway.json` asks a running gateway if it is healthy, for images without a shell.
 
 ## What it protects
 
@@ -42,8 +52,8 @@ The config is JSON only. Certificate paths start at the config file's folder. Un
 - A client that offers no hybrid group is refused with a `handshake_failure` alert, and is counted.
   Clients need for example OpenSSL 3.5, Go 1.24, JDK 27, or JDK 25 from update 25.0.5.
 
-What it does not do: it does not check who the caller is, the certificate is still a classical one, and the hop from the
-gateway to the service is plain HTTP on the same machine.
+What it does not do: it does not check who the caller is, and the certificate is still a classical one. With an `http://`
+upstream, the hop from the gateway to the service is unencrypted, so it must stay on the same machine.
 
 ## Metrics
 

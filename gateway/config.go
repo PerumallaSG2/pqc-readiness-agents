@@ -21,6 +21,19 @@ type config struct {
 	KeyFile     string  `json:"key_file"`
 	AdminListen string  `json:"admin_listen"`
 	Routes      []route `json:"routes"`
+
+	// UpstreamTLS is for https upstreams with a private CA. With it, that hop needs the hybrid key exchange too.
+	UpstreamTLS *upstreamTLS `json:"upstream_tls"`
+
+	// DrainSeconds is how long the gateway keeps serving after SIGTERM while /healthz already answers 503, so a load
+	// balancer can send new clients to another gateway first.
+	DrainSeconds int `json:"drain_seconds"`
+}
+
+type upstreamTLS struct {
+	CAFile   string `json:"ca_file"`
+	CertFile string `json:"cert_file"` // optional: the certificate this gateway shows to the services (mutual TLS)
+	KeyFile  string `json:"key_file"`
 }
 
 type route struct {
@@ -48,8 +61,12 @@ func loadConfig(path string) (*config, error) {
 		return nil, err
 	}
 	dir := filepath.Dir(path)
-	for _, p := range []*string{&cfg.CertFile, &cfg.KeyFile} {
-		if !filepath.IsAbs(*p) {
+	files := []*string{&cfg.CertFile, &cfg.KeyFile}
+	if u := cfg.UpstreamTLS; u != nil {
+		files = append(files, &u.CAFile, &u.CertFile, &u.KeyFile)
+	}
+	for _, p := range files {
+		if *p != "" && !filepath.IsAbs(*p) {
 			*p = filepath.Join(dir, *p)
 		}
 	}
@@ -72,6 +89,17 @@ func parseConfig(r io.Reader) (*config, error) {
 func (c *config) validate() error {
 	if c.CertFile == "" || c.KeyFile == "" {
 		return errors.New("cert_file and key_file are required")
+	}
+	if u := c.UpstreamTLS; u != nil {
+		if u.CAFile == "" {
+			return errors.New("upstream_tls: ca_file is required")
+		}
+		if (u.CertFile == "") != (u.KeyFile == "") {
+			return errors.New("upstream_tls: cert_file and key_file belong together")
+		}
+	}
+	if c.DrainSeconds < 0 || c.DrainSeconds > 300 {
+		return errors.New("drain_seconds must be between 0 and 300")
 	}
 	if err := checkListen(c.AdminListen); err != nil {
 		return fmt.Errorf("admin_listen: %w", err)

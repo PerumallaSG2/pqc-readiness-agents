@@ -1,0 +1,1069 @@
+diff --git a/.dockerignore b/.dockerignore
+new file mode 100644
+index 0000000..e503bee
+--- /dev/null
++++ b/.dockerignore
+@@ -0,0 +1,5 @@
++.git
++.idea
++web
++docs
++**/target
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 7ebb3e3..dcae49a 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -12,13 +12,17 @@ jobs:
+   test:
+     runs-on: ubuntu-latest
+     timeout-minutes: 25
++    strategy:
++      fail-fast: false
++      matrix:
++        java: ['21', '25']   # compiled for 21; the containers in infra/pqc run on 25
+     steps:
+       - uses: actions/checkout@v5
+ 
+       - uses: actions/setup-java@v5
+         with:
+           distribution: temurin
+-          java-version: '21'
++          java-version: ${{ matrix.java }}
+           cache: maven
+ 
+       # All five modules; needs Docker (Testcontainers, docker pause, the e2e process kills)
+@@ -46,7 +50,7 @@ jobs:
+         if: failure()
+         uses: actions/upload-artifact@v7
+         with:
+-          name: test-reports
++          name: test-reports-java-${{ matrix.java }}
+           path: |
+             services/*/target/surefire-reports
+             services/e2e-tests/target/e2e-logs
+diff --git a/.github/workflows/pqc.yml b/.github/workflows/pqc.yml
+new file mode 100644
+index 0000000..39ef1b6
+--- /dev/null
++++ b/.github/workflows/pqc.yml
+@@ -0,0 +1,46 @@
++name: Quantum-safe platform
++
++on:
++  push:
++    branches: [main]
++    paths-ignore: ['web/**', '**.md']
++  pull_request:
++    paths-ignore: ['web/**', '**.md']
++  schedule:
++    - cron: '23 5 * * 1'   # base images move, so check once a week that it still holds
++  workflow_dispatch:
++
++permissions:
++  contents: read
++
++jobs:
++  platform:
++    runs-on: ubuntu-latest
++    timeout-minutes: 30
++    env:
++      COMPOSE_FILE: infra/pqc/compose.yml
++    steps:
++      - uses: actions/checkout@v5
++
++      - name: Start the real services, Kafka and PostgreSQL
++        run: docker compose up -d --build --wait --wait-timeout 300
++
++      - name: Only the load balancer is reachable from outside
++        run: |
++          docker compose ps --format '{{.Service}} {{.Ports}}' | tee ports.txt
++          test "$(grep -- '->' ports.txt | cut -d' ' -f1 | sort -u)" = load-balancer
++
++      - name: Check every connection, then move money through it
++        run: docker compose run --rm -T check
++
++      - name: Replace both gateways and the public certificate under load
++        run: infra/pqc/load-test.sh
++
++      - name: Renew the internal certificates and check again
++        run: |
++          infra/pqc/renew.sh
++          docker compose run --rm -T check
++
++      - name: Logs
++        if: failure()
++        run: docker compose ps -a; docker compose logs --no-color --tail 150
+diff --git a/infra/docker-compose.yml b/infra/docker-compose.yml
+index 68f03d8..e8ba823 100644
+--- a/infra/docker-compose.yml
++++ b/infra/docker-compose.yml
+@@ -1,6 +1,7 @@
+ # Local infra for the payment platform. Host ports avoid ~/projects/fraud-detection (Postgres 5433, Redis 6380,
+ # Kafka 9094, app 8080, Prometheus 9091, Grafana 3001), so both stacks can run at once.
+ #   docker compose -f infra/docker-compose.yml up -d --wait
++# Nothing here is encrypted, so the ports are open to this machine only. infra/pqc has the encrypted setup.
+ services:
+   postgres:
+     image: postgres:16-alpine
+@@ -10,7 +11,7 @@ services:
+       POSTGRES_PASSWORD: app
+       POSTGRES_DB: payments
+     ports:
+-      - "${DB_PORT:-5434}:5432"
++      - "127.0.0.1:${DB_PORT:-5434}:5432"
+     volumes:
+       - payment-pgdata:/var/lib/postgresql/data
+       # One database per service. Runs only when the volume is empty; on an older volume run once:
+@@ -30,7 +31,7 @@ services:
+     image: apache/kafka:3.9.2
+     container_name: payment-kafka
+     ports:
+-      - "${KAFKA_PORT:-9095}:9095"
++      - "127.0.0.1:${KAFKA_PORT:-9095}:9095"
+     environment:
+       CLUSTER_ID: cGF5bWVudC1wbGF0Zm9ybQ   # any base64-encoded 16 bytes; fixed so restarts keep the same cluster
+       KAFKA_NODE_ID: 1
+@@ -59,7 +60,7 @@ services:
+       kafka:
+         condition: service_healthy
+     ports:
+-      - "${KAFKA_UI_PORT:-8085}:8080"
++      - "127.0.0.1:${KAFKA_UI_PORT:-8085}:8080"
+     environment:
+       KAFKA_CLUSTERS_0_NAME: local
+       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+diff --git a/infra/pqc/application-pqc.properties b/infra/pqc/application-pqc.properties
+new file mode 100644
+index 0000000..70b8acd
+--- /dev/null
++++ b/infra/pqc/application-pqc.properties
+@@ -0,0 +1,21 @@
++# On top of each service's own application.properties, in the containers only.
++spring.config.import=configtree:/certs/secrets/
++
++server.address=0.0.0.0
++server.ssl.bundle=service
++# Mutual TLS: a caller needs a certificate from the platform's CA
++server.ssl.client-auth=need
++
++spring.ssl.bundle.pem.service.keystore.certificate=file:/certs/tls.crt
++spring.ssl.bundle.pem.service.keystore.private-key=file:/certs/tls.key
++spring.ssl.bundle.pem.service.truststore.certificate=file:/certs/ca.crt
++spring.ssl.bundle.pem.service.options.enabled-protocols=TLSv1.3
++
++spring.kafka.bootstrap-servers=kafka:9092
++spring.kafka.security.protocol=SSL
++spring.kafka.ssl.bundle=service
++
++spring.datasource.password=${db-password}
++spring.datasource.hikari.data-source-properties.sslmode=verify-full
++spring.datasource.hikari.data-source-properties.sslrootcert=/certs/ca.crt
++spring.jpa.show-sql=false
+diff --git a/infra/pqc/certs.sh b/infra/pqc/certs.sh
+new file mode 100755
+index 0000000..c62c9d7
+--- /dev/null
++++ b/infra/pqc/certs.sh
+@@ -0,0 +1,133 @@
++#!/bin/sh
++# The platform's private CA.
++#   certs.sh run              issue what is missing, then renew the public certificate when it needs it
++#   certs.sh renew public     a new public certificate now; the gateways pick it up by themselves
++#   certs.sh renew internal   new certificates for the services, Kafka and PostgreSQL; they need a restart (renew.sh)
++#
++# Keys are ECDSA P-256, a classical algorithm: a certificate only has to resist forgery while the connection is made.
++# What must hold for years is the key exchange, and that is X25519MLKEM768 everywhere.
++set -eu
++umask 077
++CA=/pki/ca
++OUT=/pki/out
++PUBLIC_DAYS=30
++INTERNAL_DAYS=90
++
++new_key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1" 2>/dev/null; }
++
++# issue <folder> <file name> <days> <subject alternative names> <owner>
++issue() {
++  tmp=$(mktemp -d)
++  new_key "$tmp/key"
++  openssl req -new -key "$tmp/key" -subj "/CN=$1" -out "$tmp/csr"
++  printf 'subjectAltName=%s\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth,clientAuth\n' \
++    "$4" > "$tmp/ext"
++  openssl x509 -req -in "$tmp/csr" -CA "$CA/ca.crt" -CAkey "$CA/ca.key" -days "$3" -sha256 -extfile "$tmp/ext" \
++    -out "$tmp/crt" 2>/dev/null
++  put "$tmp/key" "$OUT/$1/$2.key" "$5"
++  put "$tmp/crt" "$OUT/$1/$2.crt" "$5"
++  rm -rf "$tmp"
++  echo "issued $1/$2.crt, valid for $3 days"
++}
++
++# put <from> <to> <owner>: readers see the old file or the new one, never half of it
++put() {
++  cp "$1" "$2.new"
++  chown "$3" "$2.new"
++  chmod 400 "$2.new"
++  mv "$2.new" "$2"
++}
++
++secret() { openssl rand -hex 24; }
++
++# internal <name> <owner> <kind>
++internal() {
++  dir=$OUT/$1
++  mkdir -p "$dir/secrets"
++  chown "$2" "$dir" "$dir/secrets"
++  put "$CA/ca.crt" "$dir/ca.crt" "$2"
++  issue "$1" tls "$INTERNAL_DAYS" "DNS:$1" "$2"
++  case $3 in
++    java | postgres) put "$CA/db-password" "$dir/secrets/db-password" "$2" ;;
++  esac
++  case $3 in
++    java)
++      # For the JDK's own HTTP client, which the services call each other with
++      tmp=$(mktemp -d)
++      pass=$(secret)
++      openssl pkcs12 -export -in "$dir/tls.crt" -inkey "$dir/tls.key" -name service -passout "pass:$pass" -out "$tmp/key.p12"
++      openssl pkcs12 -export -nokeys -in "$CA/ca.crt" -name ca -jdktrust anyExtendedKeyUsage -passout "pass:$pass" \
++        -out "$tmp/trust.p12"
++      cat > "$tmp/args" <<EOF
++-Djdk.tls.namedGroups=X25519MLKEM768
++-Djdk.tls.client.protocols=TLSv1.3
++-Djavax.net.ssl.keyStoreType=PKCS12
++-Djavax.net.ssl.keyStore=/certs/key.p12
++-Djavax.net.ssl.keyStorePassword=$pass
++-Djavax.net.ssl.trustStoreType=PKCS12
++-Djavax.net.ssl.trustStore=/certs/trust.p12
++-Djavax.net.ssl.trustStorePassword=$pass
++EOF
++      put "$tmp/key.p12" "$dir/key.p12" "$2"
++      put "$tmp/trust.p12" "$dir/trust.p12" "$2"
++      put "$tmp/args" "$dir/java.args" "$2"
++      rm -rf "$tmp"
++      ;;
++    kafka)
++      tmp=$(mktemp)
++      cat "$dir/tls.key" "$dir/tls.crt" > "$tmp"
++      put "$tmp" "$dir/keystore.pem" "$2"
++      cat > "$tmp" <<EOF
++security.protocol=SSL
++ssl.keystore.type=PEM
++ssl.keystore.location=/certs/keystore.pem
++ssl.truststore.type=PEM
++ssl.truststore.location=/certs/ca.crt
++EOF
++      put "$tmp" "$dir/client.properties" "$2"
++      rm -f "$tmp"
++      ;;
++  esac
++}
++
++all_internal() {
++  for s in payment-api payment-processor ledger-service loan-service; do internal "$s" 10001 java; done
++  internal fraud 10001 plain
++  internal kafka 1000 kafka
++  internal postgres 70 postgres
++  internal gateway 65532 plain
++  internal check 0 postgres
++}
++
++public() { issue gateway public "$PUBLIC_DAYS" "$PUBLIC_NAMES,DNS:load-balancer" 65532; }
++
++make_ca() {
++  [ -f "$CA/ca.crt" ] && return
++  new_key "$CA/ca.key"
++  openssl req -x509 -new -key "$CA/ca.key" -sha256 -days 3650 -subj "/CN=Payment platform private CA" \
++    -addext "basicConstraints=critical,CA:TRUE,pathlen:0" -addext "keyUsage=critical,keyCertSign" -out "$CA/ca.crt"
++  secret | tr -d '\n' > "$CA/db-password"
++}
++
++case ${1:-} in
++  run)
++    make_ca
++    # The last one issued, so an interrupted first run starts over
++    [ -f "$OUT/gateway/public.crt" ] || { all_internal; public; }
++    touch /tmp/ready
++    while :; do
++      openssl x509 -in "$OUT/gateway/public.crt" -noout -checkend $((PUBLIC_DAYS * 86400 / 3)) > /dev/null || public
++      openssl x509 -in "$OUT/kafka/tls.crt" -noout -checkend $((INTERNAL_DAYS * 86400 / 3)) > /dev/null ||
++        echo "WARNING: the internal certificates end soon, run infra/pqc/renew.sh"
++      sleep 3600
++    done
++    ;;
++  renew)
++    case ${2:-} in
++      public) public ;;
++      internal) all_internal ;;
++      *) echo "usage: certs.sh renew public|internal" >&2; exit 2 ;;
++    esac
++    ;;
++  *) echo "usage: certs.sh run|renew" >&2; exit 2 ;;
++esac
+diff --git a/infra/pqc/check.sh b/infra/pqc/check.sh
+new file mode 100755
+index 0000000..4c6e051
+--- /dev/null
++++ b/infra/pqc/check.sh
+@@ -0,0 +1,118 @@
++#!/bin/sh
++# Checks the running platform from the inside: what each port accepts and refuses, then real money through the gateway.
++#   docker compose -f infra/pqc/compose.yml run --rm check
++set -u
++failed=0
++C=/certs
++HYBRID=X25519MLKEM768
++
++ok() { printf '  ok    %s\n' "$1"; }
++bad() { printf '  FAIL  %s\n' "$1"; failed=1; }
++
++# hello <host:port> <s_client options...>: the group that was agreed on, or nothing if the server refused
++hello() {
++  target=$1
++  shift
++  timeout 10 openssl s_client -connect "$target" -CAfile $C/ca.crt -verify_return_error "$@" < /dev/null 2>&1 |
++    sed -n 's/^Negotiated TLS1.3 group: //p; s/^Peer Temp Key: \([^,]*\).*/\1/p; s/^New, TLSv1.2.*/TLS 1.2/p' | sort -u | tr '\n' ' '
++}
++
++# port <host:port> <what it is> [s_client options...]
++port() {
++  target=$1 what=$2
++  shift 2
++  got=$(hello "$target" "$@" -groups $HYBRID:X25519:P-256)
++  case $got in *$HYBRID*) ok "$what uses $HYBRID" ;; *) bad "$what: expected $HYBRID, got '${got:-no connection}'" ;; esac
++  for classical in X25519 P-256; do
++    got=$(hello "$target" "$@" -groups $classical)
++    [ -z "$got" ] && ok "$what refuses $classical" || bad "$what accepted $got"
++  done
++  got=$(hello "$target" "$@" -tls1_2)
++  [ -z "$got" ] && ok "$what refuses TLS 1.2" || bad "$what accepted $got"
++}
++
++echo "From outside"
++port load-balancer:8481 "payment-api"
++port load-balancer:8483 "ledger-service"
++port load-balancer:8484 "loan-service"
++
++echo "Inside the platform"
++MINE="-cert $C/tls.crt -key $C/tls.key"
++port payment-api:8081 "gateway, loans, ledger > payment-api" $MINE
++port payment-processor:8082 "ledger > payment-processor" $MINE
++port ledger-service:8083 "gateway > ledger-service" $MINE
++port loan-service:8084 "gateway > loan-service" $MINE
++port fraud:8080 "payment-processor > fraud check" $MINE
++port kafka:9092 "services > Kafka" $MINE
++port postgres:5432 "services > PostgreSQL" -starttls postgres
++
++echo "Nobody gets in without a certificate or in the clear"
++for target in payment-api:8081/payments/x payment-processor:8082/ ledger-service:8083/accounts/x loan-service:8084/loans/x fraud:8080/; do
++  name=${target%%:*}
++  curl -s -o /dev/null -m 10 --cert $C/tls.crt --key $C/tls.key --cacert $C/ca.crt "https://$target" ||
++    bad "$name does not answer a caller with a certificate"
++  curl -s -o /dev/null -m 10 --cacert $C/ca.crt "https://$target" && bad "$name let a caller in without a certificate" ||
++    ok "$name needs a certificate"
++  code=$(curl -s -o /dev/null -m 10 -w '%{http_code}' "http://$target")
++  case $code in 000 | 400) ok "$name refuses plain HTTP" ;; *) bad "$name answered plain HTTP with $code" ;; esac
++done
++timeout 10 openssl s_client -connect kafka:9092 -CAfile $C/ca.crt -ign_eof < /dev/null 2>&1 | grep -q "certificate required" &&
++  ok "Kafka needs a certificate" || bad "Kafka did not ask for a certificate"
++PGPASSWORD=$(cat $C/secrets/db-password)
++export PGPASSWORD
++for mode in "verify-full sslrootcert=$C/ca.crt" disable; do
++  answer=$(psql "host=postgres user=app dbname=payments sslmode=$mode" -Atc 'select 1' 2>&1)
++  case "$mode $answer" in
++    verify-full*1) ok "PostgreSQL answers over TLS" ;;
++    disable*"no encryption"*) ok "PostgreSQL refuses connections without TLS" ;;
++    *) bad "PostgreSQL with sslmode=$mode: $answer" ;;
++  esac
++done
++
++echo "Payments"
++api() { # api <port> <method> <path> [json] [idempotency key]
++  curl -s -m 30 --cacert $C/ca.crt --curves $HYBRID -X "$2" "https://load-balancer:$1$3" \
++    -H 'Content-Type: application/json' ${4:+-d "$4"} ${5:+-H "Idempotency-Key: $5"}
++}
++account() { api 8483 POST /accounts "{\"name\":\"$1\",\"kind\":\"$2\",\"currency\":\"USD\"}" | jq -r .id; }
++balance() { api 8483 GET "/accounts/$1" | jq -r .balance; }
++await() { # await <port> <path> <jq filter for the status>
++  for _ in $(seq 60); do
++    status=$(api "$1" GET "$2" | jq -r "$3")
++    case $status in COMPLETED | FAILED) break ;; esac
++    sleep 1
++  done
++  echo "$status"
++}
++run=$(openssl rand -hex 4)
++payer=$(account "payer-$run" CUSTOMER)
++shop=$(account "shop-$run" MERCHANT)
++lender=$(account "lender-$run" MERCHANT)
++api 8483 POST "/accounts/$payer/deposits" '{"amount":500.00}' > /dev/null
++payment=$(api 8481 POST /payments "{\"payerAccountId\":\"$payer\",\"merchantAccountId\":\"$shop\",\"amount\":10.50,
++  \"currency\":\"USD\",\"cardId\":\"card-$run\",\"merchant\":\"Corner Coffee\",\"merchantCategory\":\"RESTAURANT\",
++  \"city\":\"Austin\",\"latitude\":30.2672,\"longitude\":-97.7431,\"timestamp\":\"2026-03-14T13:15:00-05:00\"}" "pay-$run" |
++  jq -r .paymentId)
++status=$(await 8481 "/payments/$payment" .status)
++[ "$status" = COMPLETED ] && [ "$(balance "$payer")" = 489.50 ] && [ "$(balance "$shop")" = 10.50 ] &&
++  ok "a card payment completes and moves 10.50" || bad "card payment: $status, payer has $(balance "$payer")"
++
++# date arithmetic that busybox can do: a first due date 30 days from now
++due=$(date -d "@$(($(date +%s) + 30 * 86400))" +%F)
++loan=$(api 8484 POST /loans "{\"borrowerAccountId\":\"$payer\",\"servicingAccountId\":\"$lender\",\"currency\":\"USD\",
++  \"principal\":600.00,\"annualRatePercent\":9,\"termMonths\":12,\"firstDueDate\":\"$due\"}" | jq -r .loanId)
++api 8484 POST "/loans/$loan/payments" '{"amount":50.00}' "loan-$run" > /dev/null
++status=$(await 8484 "/loans/$loan/payments" '.[0].status')
++[ "$status" = COMPLETED ] && [ "$(balance "$lender")" = 50.00 ] &&
++  ok "a loan repayment completes and moves 50.00" || bad "loan repayment: $status"
++
++result=$(api 8483 POST /reconciliation/runs '{}' | jq -r .status)
++[ "$result" = CLEAN ] && ok "the reconciliation across services is CLEAN" || bad "reconciliation: $result"
++
++for path in 8481/internal/reconciliation/payments 8481//internal/reconciliation/payments 8483/holds/1; do
++  code=$(curl -s -o /dev/null -w '%{http_code}' --path-as-is --cacert $C/ca.crt "https://load-balancer:$path")
++  [ "$code" = 404 ] && ok "$path is not public" || bad "$path answered $code from outside"
++done
++
++[ $failed = 0 ] && echo "All checks passed" || echo "Some checks failed"
++exit $failed
+diff --git a/infra/pqc/compose.yml b/infra/pqc/compose.yml
+new file mode 100644
+index 0000000..d8ff12d
+--- /dev/null
++++ b/infra/pqc/compose.yml
+@@ -0,0 +1,258 @@
++# The whole platform with quantum-safe TLS on every network connection. See docs/pqc.md.
++#   docker compose -f infra/pqc/compose.yml up -d --build --wait
++# Only the load balancer has ports on this machine. Everything else is on a network without a way in or out.
++name: payments-pqc
++
++x-service: &service
++  restart: unless-stopped
++  networks: [internal]
++  mem_limit: 512m
++  depends_on: &needs
++    certs: {condition: service_healthy}
++    postgres: {condition: service_healthy}
++    kafka: {condition: service_healthy}
++
++x-gateway: &gateway
++  build:
++    context: https://github.com/PerumallaSG2/pqc-readiness-agents.git#${PQGATE_REF:-v0.2.0}:gateway
++  image: payments-pqc/gateway
++  restart: unless-stopped
++  networks: [internal, edge]
++  stop_grace_period: 30s   # drain_seconds in gateway.json plus 15 s for open requests
++  volumes:
++    - ./gateway.json:/config/gateway.json:ro
++    - certs-gateway:/certs:ro
++  healthcheck:
++    test: [CMD, /pqgate, -healthcheck, -config, /config/gateway.json]
++    interval: 2s
++    timeout: 4s
++    retries: 15
++  depends_on:
++    certs: {condition: service_healthy}
++    payment-api: {condition: service_healthy}
++    ledger-service: {condition: service_healthy}
++    loan-service: {condition: service_healthy}
++
++services:
++  # Private CA. Issues every certificate, then checks once an hour and renews the public one when a third of its life
++  # is left. The CA key never leaves this container's own volume.
++  certs:
++    build: {context: ., dockerfile: tools.Dockerfile}
++    image: payments-pqc/tools
++    command: [/scripts/certs.sh, run]
++    init: true
++    restart: unless-stopped
++    network_mode: none
++    environment:
++      PUBLIC_NAMES: ${PUBLIC_NAMES:-DNS:localhost,IP:127.0.0.1}   # what clients put in the address bar
++    volumes:
++      - ./certs.sh:/scripts/certs.sh:ro
++      - ca:/pki/ca
++      - certs-gateway:/pki/out/gateway
++      - certs-payment-api:/pki/out/payment-api
++      - certs-payment-processor:/pki/out/payment-processor
++      - certs-ledger-service:/pki/out/ledger-service
++      - certs-loan-service:/pki/out/loan-service
++      - certs-kafka:/pki/out/kafka
++      - certs-postgres:/pki/out/postgres
++      - certs-fraud:/pki/out/fraud
++      - certs-check:/pki/out/check
++    healthcheck:
++      test: [CMD, test, -f, /tmp/ready]
++      interval: 2s
++      retries: 30
++
++  # PostgreSQL 18 is the first version that can be told to use only a hybrid key exchange (ssl_groups).
++  postgres:
++    image: postgres:18-alpine
++    restart: unless-stopped
++    networks: [internal]
++    environment:
++      POSTGRES_USER: app
++      POSTGRES_PASSWORD_FILE: /certs/secrets/db-password
++      POSTGRES_DB: payments
++    command:
++      - postgres
++      - -c
++      - ssl=on
++      - -c
++      - ssl_cert_file=/certs/tls.crt
++      - -c
++      - ssl_key_file=/certs/tls.key
++      - -c
++      - ssl_min_protocol_version=TLSv1.3
++      - -c
++      - ssl_groups=X25519MLKEM768
++      - -c
++      - hba_file=/etc/pqc/pg_hba.conf
++    volumes:
++      - pgdata:/var/lib/postgresql
++      - ../postgres/init:/docker-entrypoint-initdb.d:ro
++      - ./pg_hba.conf:/etc/pqc/pg_hba.conf:ro
++      - certs-postgres:/certs:ro
++    healthcheck:
++      # Over TCP: the first start runs a temporary server that answers only on the socket
++      test: [CMD, pg_isready, -h, 127.0.0.1, -U, app, -d, loans]
++      interval: 3s
++      timeout: 5s
++      retries: 30
++    depends_on:
++      certs: {condition: service_healthy}
++
++  kafka:
++    build: {context: ., dockerfile: kafka.Dockerfile}
++    image: payments-pqc/kafka
++    restart: unless-stopped
++    networks: [internal]
++    environment:
++      CLUSTER_ID: cGF5bWVudC1wbGF0Zm9ybQ
++      KAFKA_NODE_ID: 1
++      KAFKA_PROCESS_ROLES: broker,controller
++      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
++      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
++      KAFKA_INTER_BROKER_LISTENER_NAME: MTLS
++      # The controller is in the same process, so its listener stays on loopback
++      KAFKA_LISTENERS: MTLS://:9092,CONTROLLER://localhost:9093
++      KAFKA_ADVERTISED_LISTENERS: MTLS://kafka:9092
++      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: MTLS:SSL,CONTROLLER:PLAINTEXT
++      KAFKA_SSL_CLIENT_AUTH: required
++      KAFKA_SSL_ENABLED_PROTOCOLS: TLSv1.3
++      KAFKA_SSL_KEYSTORE_TYPE: PEM
++      KAFKA_SSL_KEYSTORE_LOCATION: /certs/keystore.pem
++      KAFKA_SSL_TRUSTSTORE_TYPE: PEM
++      KAFKA_SSL_TRUSTSTORE_LOCATION: /certs/ca.crt
++      KAFKA_OPTS: -Djdk.tls.namedGroups=X25519MLKEM768
++      KAFKA_LOG_DIRS: /var/lib/kafka/data
++      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
++      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
++      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
++      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
++      KAFKA_HEAP_OPTS: -Xmx256m -Xms256m
++    volumes:
++      - kafkadata:/var/lib/kafka/data
++      - certs-kafka:/certs:ro
++    healthcheck:
++      test:
++        - CMD-SHELL
++        - KAFKA_HEAP_OPTS=-Xmx64m /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:9092 --command-config /certs/client.properties > /dev/null 2>&1
++      interval: 10s
++      timeout: 10s
++      retries: 12
++    depends_on:
++      certs: {condition: service_healthy}
++
++  payment-api:
++    <<: *service
++    build: &build
++      context: ../..
++      dockerfile: infra/pqc/service.Dockerfile
++      args: {SERVICE: payment-api, PORT: 8081}
++    image: payments-pqc/payment-api
++    environment: {DB_HOST: postgres, DB_PORT: 5432}
++    volumes: [certs-payment-api:/certs:ro]
++
++  payment-processor:
++    <<: *service
++    build:
++      <<: *build
++      args: {SERVICE: payment-processor, PORT: 8082}
++    image: payments-pqc/payment-processor
++    environment: {DB_HOST: postgres, DB_PORT: 5432, FRAUD_URL: "https://fraud:8080"}
++    volumes: [certs-payment-processor:/certs:ro]
++
++  ledger-service:
++    <<: *service
++    build:
++      <<: *build
++      args: {SERVICE: ledger-service, PORT: 8083}
++    image: payments-pqc/ledger-service
++    environment:
++      DB_HOST: postgres
++      DB_PORT: 5432
++      PAYMENT_API_URL: https://payment-api:8081
++      PROCESSOR_URL: https://payment-processor:8082
++    volumes: [certs-ledger-service:/certs:ro]
++
++  loan-service:
++    <<: *service
++    build:
++      <<: *build
++      args: {SERVICE: loan-service, PORT: 8084}
++    image: payments-pqc/loan-service
++    environment: {DB_HOST: postgres, DB_PORT: 5432, PAYMENT_API_URL: "https://payment-api:8081"}
++    volumes: [certs-loan-service:/certs:ro]
++
++  # Stands in for the separate fraud-detection project and approves everything
++  fraud:
++    image: python:3.13-alpine
++    command: [python, /app/fraud_stub.py]
++    user: "10001"
++    init: true
++    restart: unless-stopped
++    networks: [internal]
++    environment: {OPENSSL_CONF: /app/openssl.cnf}
++    volumes:
++      - ./fraud_stub.py:/app/fraud_stub.py:ro
++      - ./openssl.cnf:/app/openssl.cnf:ro
++      - certs-fraud:/certs:ro
++    depends_on:
++      certs: {condition: service_healthy}
++
++  gateway-a:
++    <<: *gateway
++  gateway-b:
++    <<: *gateway
++
++  # Passes the encrypted bytes through and holds no key: it can't read the traffic
++  load-balancer:
++    image: haproxy:3.2-alpine
++    restart: unless-stopped
++    networks: [edge]
++    ports: ["8481:8481", "8483:8483", "8484:8484"]
++    volumes: [./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro]
++    healthcheck:
++      test: [CMD, nc, -z, 127.0.0.1, "8481"]
++      interval: 3s
++      retries: 10
++    depends_on:
++      gateway-a: {condition: service_healthy}
++      gateway-b: {condition: service_healthy}
++
++  # docker compose -f infra/pqc/compose.yml run --rm check
++  check:
++    profiles: [tools]
++    image: payments-pqc/tools
++    command: [/scripts/check.sh]
++    networks: [internal, edge]
++    volumes:
++      - ./check.sh:/scripts/check.sh:ro
++      - certs-check:/certs:ro
++
++  load:
++    profiles: [tools]
++    image: grafana/k6:1.4.0
++    command: [run, --quiet, /scripts/load.js]
++    networks: [edge]
++    environment: {SSL_CERT_FILE: /certs/ca.crt, DURATION: "${LOAD_DURATION:-90s}"}
++    user: "0"
++    volumes:
++      - ./load.js:/scripts/load.js:ro
++      - certs-check:/certs:ro
++
++networks:
++  internal: {internal: true}
++  edge: {}
++
++volumes:
++  ca: {}
++  pgdata: {}
++  kafkadata: {}
++  certs-gateway: {}
++  certs-payment-api: {}
++  certs-payment-processor: {}
++  certs-ledger-service: {}
++  certs-loan-service: {}
++  certs-kafka: {}
++  certs-postgres: {}
++  certs-fraud: {}
++  certs-check: {}
+diff --git a/infra/pqc/fraud_stub.py b/infra/pqc/fraud_stub.py
+new file mode 100644
+index 0000000..4c735ac
+--- /dev/null
++++ b/infra/pqc/fraud_stub.py
+@@ -0,0 +1,50 @@
++"""Answers like fraud-detection (POST /api/transactions, then GET by id) and approves everything."""
++
++import json
++import ssl
++import uuid
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++
++
++class Handler(BaseHTTPRequestHandler):
++    protocol_version = "HTTP/1.1"
++
++    def do_POST(self):
++        self.rfile.read(int(self.headers.get("Content-Length", 0)))
++        self.answer(202, {"id": str(uuid.uuid4())})
++
++    def do_GET(self):
++        transaction = self.path.rpartition("/")[2]
++        self.answer(200, {"id": transaction, "decision": "APPROVE", "riskScore": 0, "triggeredRules": []})
++
++    def answer(self, status, body):
++        data = json.dumps(body).encode()
++        self.send_response(status)
++        self.send_header("Content-Type", "application/json")
++        self.send_header("Content-Length", str(len(data)))
++        self.end_headers()
++        self.wfile.write(data)
++
++    def log_message(self, *args):
++        pass
++
++
++class Server(ThreadingHTTPServer):
++    daemon_threads = True
++    request_queue_size = 128
++
++    def finish_request(self, request, client_address):
++        # The handshake runs in the connection's own thread, so one slow client doesn't stop the others
++        request.settimeout(130)
++        with tls.wrap_socket(request, server_side=True) as secure:
++            self.RequestHandlerClass(secure, client_address, self)
++
++    def handle_error(self, request, client_address):
++        pass  # a refused client
++
++
++tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
++tls.load_cert_chain("/certs/tls.crt", "/certs/tls.key")
++tls.load_verify_locations("/certs/ca.crt")
++tls.verify_mode = ssl.CERT_REQUIRED
++Server(("0.0.0.0", 8080), Handler).serve_forever()
+diff --git a/infra/pqc/gateway.json b/infra/pqc/gateway.json
+new file mode 100644
+index 0000000..9460393
+--- /dev/null
++++ b/infra/pqc/gateway.json
+@@ -0,0 +1,34 @@
++{
++  "cert_file": "/certs/public.crt",
++  "key_file": "/certs/public.key",
++  "admin_listen": "0.0.0.0:9464",
++  "drain_seconds": 5,
++  "upstream_tls": {
++    "ca_file": "/certs/ca.crt",
++    "cert_file": "/certs/tls.crt",
++    "key_file": "/certs/tls.key"
++  },
++  "routes": [
++    {
++      "endpoint_id": "payment-api:8081",
++      "listen": "0.0.0.0:8481",
++      "upstream": "https://payment-api:8081",
++      "allow_classical": false,
++      "block_paths": ["/internal/"]
++    },
++    {
++      "endpoint_id": "ledger-service:8083",
++      "listen": "0.0.0.0:8483",
++      "upstream": "https://ledger-service:8083",
++      "allow_classical": false,
++      "block_paths": ["/internal/", "/holds/"]
++    },
++    {
++      "endpoint_id": "loan-service:8084",
++      "listen": "0.0.0.0:8484",
++      "upstream": "https://loan-service:8084",
++      "allow_classical": false,
++      "block_paths": ["/internal/"]
++    }
++  ]
++}
+diff --git a/infra/pqc/haproxy.cfg b/infra/pqc/haproxy.cfg
+new file mode 100644
+index 0000000..f30ed1b
+--- /dev/null
++++ b/infra/pqc/haproxy.cfg
+@@ -0,0 +1,33 @@
++global
++  log stdout format raw local0 notice
++  maxconn 2000
++
++resolvers docker
++  nameserver dns 127.0.0.11:53
++  hold valid 1s
++
++defaults
++  mode tcp
++  log global
++  timeout connect 3s
++  timeout client 130s
++  timeout server 130s
++  retries 3
++  option redispatch 1
++  option httpchk GET /healthz
++  default-server check port 9464 inter 1s fall 1 rise 2 resolvers docker init-addr last,libc,none
++
++listen payment-api
++  bind :8481
++  server a gateway-a:8481
++  server b gateway-b:8481
++
++listen ledger-service
++  bind :8483
++  server a gateway-a:8483
++  server b gateway-b:8483
++
++listen loan-service
++  bind :8484
++  server a gateway-a:8484
++  server b gateway-b:8484
+diff --git a/infra/pqc/kafka.Dockerfile b/infra/pqc/kafka.Dockerfile
+new file mode 100644
+index 0000000..3ae6e4e
+--- /dev/null
++++ b/infra/pqc/kafka.Dockerfile
+@@ -0,0 +1,8 @@
++# Kafka's own image runs on an older Java without quantum-safe TLS. Java 25 has it from update 25.0.5.
++FROM eclipse-temurin:25-jre-alpine AS jre
++
++FROM apache/kafka:4.2.2
++USER root
++RUN rm -rf /opt/java/openjdk
++COPY --from=jre /opt/java/openjdk /opt/java/openjdk
++USER appuser
+diff --git a/infra/pqc/load-test.sh b/infra/pqc/load-test.sh
+new file mode 100755
+index 0000000..ed1b95f
+--- /dev/null
++++ b/infra/pqc/load-test.sh
+@@ -0,0 +1,17 @@
++#!/usr/bin/env bash
++# Steady traffic for 90 seconds. Meanwhile both gateways are replaced and the public certificate is renewed.
++# Passes only if not a single request fails.
++set -euo pipefail
++cd "$(dirname "$0")"
++serial() { docker compose run --rm -T check sh -c 'openssl s_client -connect load-balancer:8481 < /dev/null 2>/dev/null | openssl x509 -noout -serial'; }
++before=$(serial)
++docker compose run --rm -T load &
++load=$!
++sleep 15
++docker compose exec -T certs /scripts/certs.sh renew public
++sleep 15
++after=$(serial)
++./rollout.sh
++wait $load
++[ "$before" != "$after" ] || { echo "The gateways still use the old public certificate"; exit 1; }
++echo "No failed requests while both gateways and the public certificate were replaced"
+diff --git a/infra/pqc/load.js b/infra/pqc/load.js
+new file mode 100644
+index 0000000..c0b5da3
+--- /dev/null
++++ b/infra/pqc/load.js
+@@ -0,0 +1,60 @@
++// Payments and lookups through the gateway, at a steady rate. Any failed request fails the run.
++import http from 'k6/http';
++import { check } from 'k6';
++
++const API = 'https://load-balancer:8481';
++const LEDGER = 'https://load-balancer:8483';
++const duration = __ENV.DURATION;
++
++export const options = {
++  scenarios: {
++    pay: { executor: 'constant-arrival-rate', exec: 'pay', rate: 5, duration, preAllocatedVUs: 10, maxVUs: 50 },
++    look: { executor: 'constant-arrival-rate', exec: 'look', rate: 50, duration, preAllocatedVUs: 20, maxVUs: 100 },
++    // A new connection every time, so the handshake is measured as well
++    connect: { executor: 'constant-arrival-rate', exec: 'connect', rate: 10, duration, preAllocatedVUs: 10, maxVUs: 50 },
++  },
++  thresholds: {
++    http_req_failed: ['rate==0'],
++    checks: ['rate==1'],
++    dropped_iterations: ['count==0'],
++    'http_req_duration{scenario:pay}': ['p(95)<1000'],
++    'http_req_duration{scenario:look}': ['p(95)<500'],
++    'http_req_tls_handshaking{scenario:connect}': ['p(95)<250'],
++  },
++  summaryTrendStats: ['avg', 'med', 'p(95)', 'p(99)', 'max'],
++};
++
++const json = { headers: { 'Content-Type': 'application/json' } };
++
++function payment(data, key) {
++  const body = {
++    payerAccountId: data.payer, merchantAccountId: data.shop, amount: 1.0, currency: 'USD', cardId: `card-${key}`,
++    merchant: 'Load test', merchantCategory: 'RESTAURANT', city: 'Austin', latitude: 30.2672, longitude: -97.7431,
++    timestamp: '2026-03-14T13:15:00-05:00',
++  };
++  return http.post(`${API}/payments`, JSON.stringify(body),
++    { headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key } });
++}
++
++export function setup() {
++  const account = (kind) =>
++    http.post(`${LEDGER}/accounts`, JSON.stringify({ name: `load-${kind}`, kind, currency: 'USD' }), json).json('id');
++  const data = { payer: account('CUSTOMER'), shop: account('MERCHANT'), run: Date.now() };
++  http.post(`${LEDGER}/accounts/${data.payer}/deposits`, JSON.stringify({ amount: 100000 }), json);
++  data.payment = payment(data, `load-${data.run}`).json('paymentId');
++  return data;
++}
++
++export function pay(data) {
++  const response = payment(data, `load-${data.run}-${__VU}-${__ITER}`);
++  check(response, { 'payment accepted': (r) => r.status === 201 });
++}
++
++export function look(data) {
++  check(http.get(`${API}/payments/${data.payment}`), { 'payment found': (r) => r.status === 200 });
++}
++
++export function connect(data) {
++  const response = http.get(`${API}/payments/${data.payment}`, { headers: { Connection: 'close' } });
++  check(response, { 'payment found': (r) => r.status === 200 });
++}
+diff --git a/infra/pqc/openssl.cnf b/infra/pqc/openssl.cnf
+new file mode 100644
+index 0000000..a2c20b9
+--- /dev/null
++++ b/infra/pqc/openssl.cnf
+@@ -0,0 +1,9 @@
++# For the fraud stub: Python 3.13 has no setting of its own for the key exchange
++openssl_conf = main
++[main]
++ssl_conf = ssl
++[ssl]
++system_default = defaults
++[defaults]
++MinProtocol = TLSv1.3
++Groups = X25519MLKEM768
+diff --git a/infra/pqc/pg_hba.conf b/infra/pqc/pg_hba.conf
+new file mode 100644
+index 0000000..405788a
+--- /dev/null
++++ b/infra/pqc/pg_hba.conf
+@@ -0,0 +1,3 @@
++# The socket is only reachable inside the container. From the network: TLS and a password, or nothing.
++local    all  all       trust
++hostssl  all  all  all  scram-sha-256
+diff --git a/infra/pqc/renew.sh b/infra/pqc/renew.sh
+new file mode 100755
+index 0000000..13bc488
+--- /dev/null
++++ b/infra/pqc/renew.sh
+@@ -0,0 +1,11 @@
++#!/usr/bin/env bash
++# New certificates for the connections inside the platform. They last 90 days. The public certificate renews by itself.
++# Kafka and the services restart one after the other, so requests fail for a short time: run it in a quiet hour.
++set -euo pipefail
++cd "$(dirname "$0")"
++docker compose exec -T certs /scripts/certs.sh renew internal
++docker compose exec -T postgres psql -qU app -d payments -c 'select pg_reload_conf()' > /dev/null
++for service in kafka fraud payment-api payment-processor ledger-service loan-service; do
++  docker compose restart "$service"
++  docker compose up -d --no-deps --no-build --no-recreate --wait "$service"
++done
+diff --git a/infra/pqc/rollout.sh b/infra/pqc/rollout.sh
+new file mode 100755
+index 0000000..86aaacc
+--- /dev/null
++++ b/infra/pqc/rollout.sh
+@@ -0,0 +1,11 @@
++#!/usr/bin/env bash
++# Replaces the gateways one at a time, for a new gateway version or a changed gateway.json. The other one keeps serving.
++#   infra/pqc/rollout.sh [version]      for example v0.2.0; going back is the same command with the old version
++set -euo pipefail
++cd "$(dirname "$0")"
++[ $# -gt 0 ] && export PQGATE_REF=$1
++docker compose build gateway-a
++for gateway in gateway-a gateway-b; do
++  docker compose up -d --no-deps --no-build --force-recreate --wait "$gateway"
++  sleep 5   # the load balancer needs two good health checks before it uses the new one
++done
+diff --git a/infra/pqc/service.Dockerfile b/infra/pqc/service.Dockerfile
+new file mode 100644
+index 0000000..d848987
+--- /dev/null
++++ b/infra/pqc/service.Dockerfile
+@@ -0,0 +1,18 @@
++# One image per service, from the same build. Compiled for Java 21, run on Java 25.
++FROM maven:3.9-eclipse-temurin-25 AS build
++WORKDIR /src
++COPY . .
++RUN --mount=type=cache,target=/root/.m2 mvn -B -ntp -DskipTests package
++
++FROM eclipse-temurin:25-jre-alpine
++ARG SERVICE
++ARG PORT
++ENV PORT=$PORT SPRING_PROFILES_ACTIVE=pqc
++RUN adduser -D -H -u 10001 app
++WORKDIR /app
++COPY --from=build /src/services/$SERVICE/target/$SERVICE-*.jar app.jar
++COPY infra/pqc/application-pqc.properties config/
++USER 10001
++HEALTHCHECK --interval=3s --timeout=3s --start-period=90s --retries=5 CMD nc -z 127.0.0.1 $PORT
++# java.args is written by certs.sh. It limits TLS to X25519MLKEM768: on a Java that doesn't know it, nothing connects.
++ENTRYPOINT ["java", "@/certs/java.args", "-XX:MaxRAMPercentage=60", "-XX:+UseSerialGC", "-jar", "app.jar"]
+diff --git a/infra/pqc/tools.Dockerfile b/infra/pqc/tools.Dockerfile
+new file mode 100644
+index 0000000..38fe711
+--- /dev/null
++++ b/infra/pqc/tools.Dockerfile
+@@ -0,0 +1,3 @@
++# OpenSSL 3.5, which can do X25519MLKEM768. Used to issue certificates and to check the running platform.
++FROM alpine:3.23
++RUN apk add --no-cache openssl curl jq postgresql18-client
+diff --git a/services/ledger-service/src/main/resources/application.properties b/services/ledger-service/src/main/resources/application.properties
+index 3c4c684..62c87ca 100644
+--- a/services/ledger-service/src/main/resources/application.properties
++++ b/services/ledger-service/src/main/resources/application.properties
+@@ -2,6 +2,8 @@
+ # Server
+ # ===============================
+ server.port=8083
++# This machine only: plain HTTP must not leave it. The quantum-safe setup (docs/pqc.md) puts TLS in front.
++server.address=${SERVER_ADDRESS:127.0.0.1}
+ spring.application.name=ledger-service
+ 
+ # ===============================
+diff --git a/services/loan-service/src/main/resources/application.properties b/services/loan-service/src/main/resources/application.properties
+index 59090d7..a8c5862 100644
+--- a/services/loan-service/src/main/resources/application.properties
++++ b/services/loan-service/src/main/resources/application.properties
+@@ -2,6 +2,8 @@
+ # Server
+ # ===============================
+ server.port=8084
++# This machine only: plain HTTP must not leave it. The quantum-safe setup (docs/pqc.md) puts TLS in front.
++server.address=${SERVER_ADDRESS:127.0.0.1}
+ spring.application.name=loan-service
+ 
+ # ===============================
+diff --git a/services/payment-api/src/main/resources/application.properties b/services/payment-api/src/main/resources/application.properties
+index 4bffb83..6330e51 100644
+--- a/services/payment-api/src/main/resources/application.properties
++++ b/services/payment-api/src/main/resources/application.properties
+@@ -2,6 +2,8 @@
+ # Server
+ # ===============================
+ server.port=8081
++# This machine only: plain HTTP must not leave it. The quantum-safe setup (docs/pqc.md) puts TLS in front.
++server.address=${SERVER_ADDRESS:127.0.0.1}
+ spring.application.name=payment-api
+ 
+ # ===============================
+diff --git a/services/payment-processor/src/main/resources/application.properties b/services/payment-processor/src/main/resources/application.properties
+index 9594e14..0cfc77c 100644
+--- a/services/payment-processor/src/main/resources/application.properties
++++ b/services/payment-processor/src/main/resources/application.properties
+@@ -2,6 +2,8 @@
+ # Server
+ # ===============================
+ server.port=8082
++# This machine only: plain HTTP must not leave it. The quantum-safe setup (docs/pqc.md) puts TLS in front.
++server.address=${SERVER_ADDRESS:127.0.0.1}
+ spring.application.name=payment-processor
+ 
+ # ===============================

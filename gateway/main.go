@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -23,15 +24,45 @@ const shutdownTimeout = 15 * time.Second
 func main() {
 	configPath := flag.String("config", "gateway.json", "path to the JSON config file")
 	checkOnly := flag.Bool("check", false, "check the config and certificate, then exit")
+	health := flag.Bool("healthcheck", false, "ask a running gateway with this config if it is healthy, then exit")
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *health {
+		if err := healthcheck(*configPath); err != nil {
+			log.Error("not healthy", "error", err.Error())
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(ctx, *configPath, *checkOnly, log); err != nil {
 		log.Error("pqgate stopped", "error", err.Error())
 		os.Exit(1)
 	}
+}
+
+// healthcheck is for container images without a shell or curl.
+func healthcheck(configPath string) error {
+	cfg, err := loadConfig(configPath)
+	if err != nil {
+		return err
+	}
+	host, port, _ := net.SplitHostPort(cfg.AdminListen)
+	if isWildcard(host) {
+		host = "127.0.0.1"
+	}
+	client := http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get("http://" + net.JoinHostPort(host, port) + "/healthz")
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return errors.New(resp.Status)
+	}
+	return nil
 }
 
 func run(ctx context.Context, configPath string, checkOnly bool, log *slog.Logger) error {
@@ -43,25 +74,38 @@ func run(ctx context.Context, configPath string, checkOnly bool, log *slog.Logge
 	if err != nil {
 		return err
 	}
+	upstreams, err := newUpstreamClient(cfg.UpstreamTLS)
+	if err != nil {
+		return err
+	}
 	if checkOnly {
 		log.Info("config is valid", "routes", len(cfg.Routes))
 		return nil
 	}
 
+	stores := []*certStore{certs}
+	if upstreams != nil && upstreams.certs != nil {
+		stores = append(stores, upstreams.certs)
+	}
+	for _, s := range stores {
+		go s.watch(ctx, certCheckInterval, log)
+	}
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(hup)
 	go func() {
 		for range hup {
-			if err := certs.reload(); err != nil {
-				log.Error("certificate not reloaded, still using the old one", "error", err.Error())
-				continue
+			for _, s := range stores {
+				if err := s.reload(); err != nil {
+					log.Error("certificate not reloaded, still using the old one", "file", s.certFile, "error", err.Error())
+					continue
+				}
+				log.Info("certificate reloaded", "file", s.certFile)
 			}
-			log.Info("certificate reloaded")
 		}
 	}()
 
-	gw, err := newGateway(cfg, certs, log)
+	gw, err := newGateway(cfg, certs, upstreams, log)
 	if err != nil {
 		return err
 	}
@@ -73,11 +117,13 @@ type gateway struct {
 	log       *slog.Logger
 	servers   []*http.Server
 	listeners []net.Listener
+	drain     time.Duration
+	draining  *atomic.Bool
 }
 
 // newGateway opens every port before serving any, so a port conflict stops the start and nothing is half up.
-func newGateway(cfg *config, certs *certStore, log *slog.Logger) (*gateway, error) {
-	g := &gateway{log: log}
+func newGateway(cfg *config, certs *certStore, upstreams *upstreamClient, log *slog.Logger) (*gateway, error) {
+	g := &gateway{log: log, drain: time.Duration(cfg.DrainSeconds) * time.Second, draining: &atomic.Bool{}}
 	m := newMetrics(cfg.Routes)
 	refusals := newRefusalLog(log)
 
@@ -89,7 +135,7 @@ func newGateway(cfg *config, certs *certStore, log *slog.Logger) (*gateway, erro
 		}
 		tlsConfig := serverTLSConfig(r.AllowClassical, certs.get)
 		g.add(&handshakeListener{Listener: ln, config: tlsConfig, route: r, metrics: m, refusals: refusals},
-			newRouteServer(r, tlsConfig, m, log))
+			newRouteServer(r, tlsConfig, upstreams, g.draining, m, log))
 		log.Info("route ready", "endpoint", r.EndpointID, "listen", ln.Addr().String(), "upstream", r.Upstream,
 			"allow_classical", r.AllowClassical, "block_paths", r.BlockPaths)
 	}
@@ -103,7 +149,7 @@ func newGateway(cfg *config, certs *certStore, log *slog.Logger) (*gateway, erro
 		log.Warn("the admin listener is not on loopback: anyone who can reach it can read the metrics",
 			"admin_listen", cfg.AdminListen)
 	}
-	g.add(ln, newAdminServer(m, log))
+	g.add(ln, newAdminServer(m, g.draining, log))
 	return g, nil
 }
 
@@ -127,6 +173,14 @@ func (g *gateway) serve(ctx context.Context) error {
 	var err error
 	select {
 	case <-ctx.Done():
+		g.draining.Store(true) // /healthz answers 503 and clients are told to reconnect, but requests still work
+		if g.drain > 0 {
+			g.log.Info("draining", "seconds", g.drain.Seconds())
+			select {
+			case <-time.After(g.drain):
+			case err = <-failed:
+			}
+		}
 	case err = <-failed:
 	}
 

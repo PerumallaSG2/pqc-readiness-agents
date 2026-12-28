@@ -1,0 +1,681 @@
+diff --git a/README.md b/README.md
+index e407b74..76362d0 100644
+--- a/README.md
++++ b/README.md
+@@ -8,7 +8,7 @@ halfway and watch where the money is. It simulates the services in the browser a
+ Three Spring Boot services take card payments to merchants and move the money between ledger accounts
+ **effectively once**, even though Kafka only promises at-least-once delivery. They do it with a double-entry
+ ledger, a transactional outbox/inbox, an orchestrated saga with compensation, and a fail-closed check against a
+-real, separate [fraud-detection](https://github.com/PerumallaSG2/fraud-detection) service. **242 tests**
++real, separate [fraud-detection](https://github.com/PerumallaSG2/fraud-detection) service. **245 tests**
+ back this up, including 15 fault-injection scenarios that kill real processes and pause Kafka. Every scenario
+ ends with a clean reconciliation.
+ 
+@@ -115,12 +115,12 @@ lender's, so it gets the same hold, fraud check and capture. The loan is credite
+ 
+ | Module | Tests | What they cover |
+ |---|---:|---|
+-| ledger-service | 50 | postings, deferred zero-sum constraint, concurrent debits, holds, Kafka commands, reconciliation |
+-| payment-api | 44 | idempotency (replay / 422 / 409), outbox, payment events, review, reconciliation endpoint |
++| ledger-service | 51 | postings, deferred zero-sum constraint, concurrent debits, holds, Kafka commands, reconciliation |
++| payment-api | 45 | idempotency (replay / 422 / 409), outbox, payment events, review, reconciliation endpoint |
+ | payment-processor | 46 | saga and compensation, stuck-saga sweep, fraud client (retries, timeouts, malformed answers) |
+-| loan-service | 87 | schedule, interest, late fees, payoff quotes, idempotency, retries, settlement from events (payment-api is a stub) |
++| loan-service | 88 | schedule, interest, late fees, payoff quotes, idempotency, retries, settlement from events (payment-api is a stub) |
+ | e2e-tests | 15 | fault injection: the 3 payment services as real processes on one Postgres and one Kafka |
+-| **Total** | **242** | 0 skipped. CI fails if any test is skipped. |
++| **Total** | **245** | 0 skipped. CI fails if any test is skipped. |
+ 
+ ### Fault injection (`services/e2e-tests`)
+ 
+@@ -186,7 +186,12 @@ released. That's the fail-closed policy working, not a bug.
+ `http://localhost:8080`. On an 8 GB machine, run each service from its jar with `-Xmx256m -XX:+UseSerialGC`
+ ([manual run](docs/manual-run.md)).
+ 
+-Then try a payment:
++**In the browser**, each service has a Swagger page to try its endpoints. Start with the ledger, because payments and
++loans need account ids: [ledger-service](http://localhost:8083/swagger-ui.html),
++[payment-api](http://localhost:8081/swagger-ui.html), [loan-service](http://localhost:8084/swagger-ui.html). Set
++`SWAGGER_ENABLED=false` to turn them off.
++
++Or try a payment from the command line:
+ 
+ (Needs jq: `brew install jq`)
+ 
+diff --git a/pom.xml b/pom.xml
+index 713933f..fe9ba16 100644
+--- a/pom.xml
++++ b/pom.xml
+@@ -20,6 +20,8 @@
+ 
+     <properties>
+         <java.version>21</java.version>
++        <!-- Not in the Boot BOM. 3.0.x is the line for Spring Boot 4.0.x -->
++        <springdoc.version>3.0.3</springdoc.version>
+     </properties>
+ 
+     <modules>
+diff --git a/services/ledger-service/pom.xml b/services/ledger-service/pom.xml
+index e9536c1..f4bf06d 100644
+--- a/services/ledger-service/pom.xml
++++ b/services/ledger-service/pom.xml
+@@ -27,6 +27,12 @@
+             <groupId>org.springframework.boot</groupId>
+             <artifactId>spring-boot-starter-validation</artifactId>
+         </dependency>
++        <!-- Swagger UI at /swagger-ui.html, the API description at /v3/api-docs -->
++        <dependency>
++            <groupId>org.springdoc</groupId>
++            <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
++            <version>${springdoc.version}</version>
++        </dependency>
+ 
+         <!-- ledger.commands in, ledger.events out (through the outbox) -->
+         <dependency>
+diff --git a/services/ledger-service/src/main/java/com/gopi/payments/ledger/api/AccountController.java b/services/ledger-service/src/main/java/com/gopi/payments/ledger/api/AccountController.java
+index 9f4c0ea..7b10814 100644
+--- a/services/ledger-service/src/main/java/com/gopi/payments/ledger/api/AccountController.java
++++ b/services/ledger-service/src/main/java/com/gopi/payments/ledger/api/AccountController.java
+@@ -2,6 +2,7 @@ package com.gopi.payments.ledger.api;
+ 
+ import com.gopi.payments.ledger.domain.Account;
+ import com.gopi.payments.ledger.service.AccountService;
++import io.swagger.v3.oas.annotations.Operation;
+ import jakarta.validation.Valid;
+ import org.springframework.http.HttpStatus;
+ import org.springframework.http.ResponseEntity;
+@@ -20,6 +21,7 @@ public class AccountController {
+         this.accountService = accountService;
+     }
+ 
++    @Operation(summary = "Create an account")
+     @PostMapping
+     public ResponseEntity<AccountResponse> create(@Valid @RequestBody CreateAccountRequest request) {
+         Account account = accountService.create(request.name(), request.kind(), request.currency(),
+@@ -27,11 +29,13 @@ public class AccountController {
+         return ResponseEntity.created(URI.create("/accounts/" + account.getId())).body(AccountResponse.from(account));
+     }
+ 
++    @Operation(summary = "Read an account and its balance")
+     @GetMapping("/{id}")
+     public AccountResponse get(@PathVariable UUID id) {
+         return AccountResponse.from(accountService.get(id));
+     }
+ 
++    @Operation(summary = "Put money into an account")
+     @PostMapping("/{id}/deposits")
+     @ResponseStatus(HttpStatus.CREATED)
+     public DepositResponse deposit(@PathVariable UUID id, @Valid @RequestBody DepositRequest request) {
+diff --git a/services/ledger-service/src/main/java/com/gopi/payments/ledger/api/CreateAccountRequest.java b/services/ledger-service/src/main/java/com/gopi/payments/ledger/api/CreateAccountRequest.java
+index 254ba89..160f006 100644
+--- a/services/ledger-service/src/main/java/com/gopi/payments/ledger/api/CreateAccountRequest.java
++++ b/services/ledger-service/src/main/java/com/gopi/payments/ledger/api/CreateAccountRequest.java
+@@ -1,6 +1,7 @@
+ package com.gopi.payments.ledger.api;
+ 
+ import com.gopi.payments.ledger.domain.AccountKind;
++import io.swagger.v3.oas.annotations.media.Schema;
+ import jakarta.validation.constraints.NotBlank;
+ import jakarta.validation.constraints.NotNull;
+ import jakarta.validation.constraints.Pattern;
+@@ -10,6 +11,8 @@ import jakarta.validation.constraints.Size;
+  * kind must be CUSTOMER or MERCHANT; HOLDS and EXTERNAL are system accounts. allowNegative is optional (default
+  * false); it's a {@code Boolean} because Jackson 3 fails on a missing primitive (FAIL_ON_NULL_FOR_PRIMITIVES).
+  */
++@Schema(example = """
++        {"name": "alice", "kind": "CUSTOMER", "currency": "USD"}""")
+ public record CreateAccountRequest(
+         @NotBlank @Size(max = 100) String name,
+         @NotNull AccountKind kind,
+diff --git a/services/ledger-service/src/main/java/com/gopi/payments/ledger/api/DepositRequest.java b/services/ledger-service/src/main/java/com/gopi/payments/ledger/api/DepositRequest.java
+index f4e4467..d215f68 100644
+--- a/services/ledger-service/src/main/java/com/gopi/payments/ledger/api/DepositRequest.java
++++ b/services/ledger-service/src/main/java/com/gopi/payments/ledger/api/DepositRequest.java
+@@ -1,10 +1,13 @@
+ package com.gopi.payments.ledger.api;
+ 
++import io.swagger.v3.oas.annotations.media.Schema;
+ import jakarta.validation.constraints.Digits;
+ import jakarta.validation.constraints.NotNull;
+ import jakarta.validation.constraints.Positive;
+ 
+ import java.math.BigDecimal;
+ 
++@Schema(example = """
++        {"amount": 2000.00}""")
+ public record DepositRequest(@NotNull @Positive @Digits(integer = 17, fraction = 2) BigDecimal amount) {
+ }
+diff --git a/services/ledger-service/src/main/java/com/gopi/payments/ledger/api/HoldController.java b/services/ledger-service/src/main/java/com/gopi/payments/ledger/api/HoldController.java
+index e0634d5..d0924a5 100644
+--- a/services/ledger-service/src/main/java/com/gopi/payments/ledger/api/HoldController.java
++++ b/services/ledger-service/src/main/java/com/gopi/payments/ledger/api/HoldController.java
+@@ -2,6 +2,7 @@ package com.gopi.payments.ledger.api;
+ 
+ import com.gopi.payments.ledger.domain.Hold;
+ import com.gopi.payments.ledger.service.HoldService;
++import io.swagger.v3.oas.annotations.Operation;
+ import jakarta.validation.Valid;
+ import org.springframework.http.ResponseEntity;
+ import org.springframework.web.bind.annotation.*;
+@@ -19,6 +20,7 @@ public class HoldController {
+         this.holdService = holdService;
+     }
+ 
++    @Operation(summary = "Set money aside")
+     @PostMapping
+     public ResponseEntity<HoldResponse> create(@Valid @RequestBody CreateHoldRequest request) {
+         Hold hold = holdService.hold(request.payerAccountId(), request.merchantAccountId(), request.amount(),
+@@ -26,16 +28,19 @@ public class HoldController {
+         return ResponseEntity.created(URI.create("/holds/" + hold.getId())).body(HoldResponse.from(hold));
+     }
+ 
++    @Operation(summary = "Read a hold")
+     @GetMapping("/{id}")
+     public HoldResponse get(@PathVariable UUID id) {
+         return HoldResponse.from(holdService.get(id));
+     }
+ 
++    @Operation(summary = "Pay the held money to the merchant")
+     @PostMapping("/{id}/capture")
+     public HoldResponse capture(@PathVariable UUID id) {
+         return HoldResponse.from(holdService.capture(id));
+     }
+ 
++    @Operation(summary = "Give the held money back")
+     @PostMapping("/{id}/release")
+     public HoldResponse release(@PathVariable UUID id) {
+         return HoldResponse.from(holdService.release(id));
+diff --git a/services/ledger-service/src/main/java/com/gopi/payments/ledger/api/OpenApiConfig.java b/services/ledger-service/src/main/java/com/gopi/payments/ledger/api/OpenApiConfig.java
+new file mode 100644
+index 0000000..df69a51
+--- /dev/null
++++ b/services/ledger-service/src/main/java/com/gopi/payments/ledger/api/OpenApiConfig.java
+@@ -0,0 +1,20 @@
++package com.gopi.payments.ledger.api;
++
++import io.swagger.v3.oas.models.OpenAPI;
++import io.swagger.v3.oas.models.info.Info;
++import org.springframework.context.annotation.Bean;
++import org.springframework.context.annotation.Configuration;
++
++/** Title and introduction of the Swagger page. The endpoints come from the controllers. */
++@Configuration(proxyBeanMethods = false)
++class OpenApiConfig {
++
++    @Bean
++    OpenAPI openApi() {
++        return new OpenAPI().info(new Info().title("ledger-service").version("1").description("""
++                Accounts, holds and reconciliation on a double-entry ledger.
++
++                Start here: create a CUSTOMER and a MERCHANT account, then deposit money for the customer.
++                """));
++    }
++}
+diff --git a/services/ledger-service/src/main/resources/application.properties b/services/ledger-service/src/main/resources/application.properties
+index 3c4c684..f444c64 100644
+--- a/services/ledger-service/src/main/resources/application.properties
++++ b/services/ledger-service/src/main/resources/application.properties
+@@ -4,6 +4,16 @@
+ server.port=8083
+ spring.application.name=ledger-service
+ 
++# ===============================
++# Swagger UI (/swagger-ui.html)
++# ===============================
++# There is no authentication, so set SWAGGER_ENABLED=false anywhere other people can reach the service.
++springdoc.api-docs.enabled=${SWAGGER_ENABLED:true}
++springdoc.swagger-ui.enabled=${SWAGGER_ENABLED:true}
++springdoc.swagger-ui.try-it-out-enabled=true
++# Otherwise every endpoint would list every error of ApiExceptionHandler, also those it can't return.
++springdoc.override-with-generic-response=false
++
+ # ===============================
+ # Database (PostgreSQL via infra/docker-compose.yml, host port 5434, database "ledger")
+ # ===============================
+diff --git a/services/ledger-service/src/test/java/com/gopi/payments/ledger/OpenApiTest.java b/services/ledger-service/src/test/java/com/gopi/payments/ledger/OpenApiTest.java
+new file mode 100644
+index 0000000..ac01ac7
+--- /dev/null
++++ b/services/ledger-service/src/test/java/com/gopi/payments/ledger/OpenApiTest.java
+@@ -0,0 +1,34 @@
++package com.gopi.payments.ledger;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++import org.junit.jupiter.api.Test;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.test.context.SpringBootTest;
++import org.springframework.boot.test.web.server.LocalServerPort;
++import org.springframework.context.annotation.Import;
++import org.springframework.http.HttpStatus;
++import org.springframework.http.ResponseEntity;
++import org.springframework.web.client.RestClient;
++import tools.jackson.databind.JsonNode;
++import tools.jackson.databind.ObjectMapper;
++
++@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
++@Import({PostgresTestcontainer.class, KafkaTestcontainer.class})
++class OpenApiTest {
++
++    @LocalServerPort int port;
++    @Autowired ObjectMapper objectMapper;
++
++    @Test
++    void swaggerPageAndDescriptionAreServed() {
++        JsonNode paths = objectMapper.readTree(get("/v3/api-docs").getBody()).get("paths");
++        assertThat(paths.has("/accounts")).isTrue();
++        assertThat(paths.has("/accounts/{id}/deposits")).isTrue();
++        assertThat(get("/swagger-ui/index.html").getStatusCode()).isEqualTo(HttpStatus.OK);
++    }
++
++    private ResponseEntity<String> get(String path) {
++        return RestClient.create("http://localhost:" + port).get().uri(path).retrieve().toEntity(String.class);
++    }
++}
+diff --git a/services/loan-service/pom.xml b/services/loan-service/pom.xml
+index e150e68..f9c7b26 100644
+--- a/services/loan-service/pom.xml
++++ b/services/loan-service/pom.xml
+@@ -28,6 +28,12 @@
+             <groupId>org.springframework.boot</groupId>
+             <artifactId>spring-boot-starter-validation</artifactId>
+         </dependency>
++        <!-- Swagger UI at /swagger-ui.html, the API description at /v3/api-docs -->
++        <dependency>
++            <groupId>org.springdoc</groupId>
++            <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
++            <version>${springdoc.version}</version>
++        </dependency>
+ 
+         <!-- payment.events in -->
+         <dependency>
+diff --git a/services/loan-service/src/main/java/com/gopi/payments/loan/api/CreateLoanPaymentRequest.java b/services/loan-service/src/main/java/com/gopi/payments/loan/api/CreateLoanPaymentRequest.java
+index 4ad0672..a926af8 100644
+--- a/services/loan-service/src/main/java/com/gopi/payments/loan/api/CreateLoanPaymentRequest.java
++++ b/services/loan-service/src/main/java/com/gopi/payments/loan/api/CreateLoanPaymentRequest.java
+@@ -1,5 +1,6 @@
+ package com.gopi.payments.loan.api;
+ 
++import io.swagger.v3.oas.annotations.media.Schema;
+ import jakarta.validation.constraints.Digits;
+ import jakarta.validation.constraints.NotNull;
+ import jakarta.validation.constraints.Positive;
+@@ -8,6 +9,8 @@ import java.math.BigDecimal;
+ import java.util.UUID;
+ 
+ /** {@code payoffQuoteId} is only for paying a payoff quote; {@code amount} must then be exactly the quote's. */
++@Schema(example = """
++        {"amount": 105.00}""")
+ public record CreateLoanPaymentRequest(
+         @NotNull @Positive @Digits(integer = 17, fraction = 2) BigDecimal amount,
+         UUID payoffQuoteId) {
+diff --git a/services/loan-service/src/main/java/com/gopi/payments/loan/api/CreateLoanRequest.java b/services/loan-service/src/main/java/com/gopi/payments/loan/api/CreateLoanRequest.java
+index e8f92a1..3d2795a 100644
+--- a/services/loan-service/src/main/java/com/gopi/payments/loan/api/CreateLoanRequest.java
++++ b/services/loan-service/src/main/java/com/gopi/payments/loan/api/CreateLoanRequest.java
+@@ -1,5 +1,6 @@
+ package com.gopi.payments.loan.api;
+ 
++import io.swagger.v3.oas.annotations.media.Schema;
+ import jakarta.validation.constraints.DecimalMax;
+ import jakarta.validation.constraints.Digits;
+ import jakarta.validation.constraints.Max;
+@@ -17,6 +18,16 @@ import java.util.UUID;
+  * {@code annualRatePercent} 7.5 means 7.5 % a year. Both accounts are ledger accounts: repayments go from the
+  * borrower's to the servicing account. termMonths is an {@code Integer} because Jackson 3 fails on a missing primitive.
+  */
++@Schema(example = """
++        {
++          "borrowerAccountId": "<id of a CUSTOMER account>",
++          "servicingAccountId": "<id of a MERCHANT account>",
++          "currency": "USD",
++          "principal": 1200.00,
++          "annualRatePercent": 9,
++          "termMonths": 12,
++          "firstDueDate": "<yyyy-mm-dd, within two months from today>"
++        }""")
+ public record CreateLoanRequest(
+         @NotNull UUID borrowerAccountId,
+         @NotNull UUID servicingAccountId,
+diff --git a/services/loan-service/src/main/java/com/gopi/payments/loan/api/LoanController.java b/services/loan-service/src/main/java/com/gopi/payments/loan/api/LoanController.java
+index 97cbd23..fa80bed 100644
+--- a/services/loan-service/src/main/java/com/gopi/payments/loan/api/LoanController.java
++++ b/services/loan-service/src/main/java/com/gopi/payments/loan/api/LoanController.java
+@@ -5,6 +5,8 @@ import com.gopi.payments.loan.service.LoanPaymentService;
+ import com.gopi.payments.loan.service.LoanPaymentService.Accepted;
+ import com.gopi.payments.loan.service.LoanService;
+ import com.gopi.payments.loan.service.PayoffQuoteService;
++import io.swagger.v3.oas.annotations.Operation;
++import io.swagger.v3.oas.annotations.Parameter;
+ import jakarta.validation.Valid;
+ import org.springframework.http.HttpStatus;
+ import org.springframework.http.ResponseEntity;
+@@ -31,6 +33,7 @@ public class LoanController {
+         this.quotes = quotes;
+     }
+ 
++    @Operation(summary = "Create a loan")
+     @PostMapping
+     public ResponseEntity<LoanResponse> create(@Valid @RequestBody CreateLoanRequest r) {
+         LoanResponse loan = LoanResponse.from(loans.create(r.borrowerAccountId(), r.servicingAccountId(), r.currency(),
+@@ -38,11 +41,13 @@ public class LoanController {
+         return ResponseEntity.created(URI.create("/loans/" + loan.loanId())).body(loan);
+     }
+ 
++    @Operation(summary = "Terms, what is owed today and the next instalment")
+     @GetMapping("/{id}")
+     public LoanResponse get(@PathVariable UUID id) {
+         return LoanResponse.from(loans.get(id));
+     }
+ 
++    @Operation(summary = "The repayment schedule")
+     @GetMapping("/{id}/schedule")
+     public ScheduleResponse schedule(@PathVariable UUID id) {
+         return new ScheduleResponse(id, loans.get(id).loan().account().schedule());
+@@ -52,10 +57,14 @@ public class LoanController {
+      * 201: the payment is stored and will be sent to payment-api. It has not moved any money yet, and can still fail;
+      * GET /loans/{id}/payments shows how it went.
+      */
++    @Operation(summary = "Pay an instalment, or pay off the loan with a quote")
+     @PostMapping("/{id}/payments")
+-    public ResponseEntity<CreateLoanPaymentResponse> pay(@PathVariable UUID id,
+-                                                         @RequestHeader(IDEMPOTENCY_KEY) String idempotencyKey,
+-                                                         @Valid @RequestBody CreateLoanPaymentRequest request) {
++    public ResponseEntity<CreateLoanPaymentResponse> pay(
++            @PathVariable UUID id,
++            @Parameter(description = "Any text, new for each payment. The same one again returns the first payment",
++                    example = "payment-1")
++            @RequestHeader(IDEMPOTENCY_KEY) String idempotencyKey,
++            @Valid @RequestBody CreateLoanPaymentRequest request) {
+         Accepted accepted = payments.accept(id, idempotencyKey, request.amount(), request.payoffQuoteId());
+         ResponseEntity.BodyBuilder response = ResponseEntity.status(HttpStatus.CREATED)
+                 .location(URI.create("/loans/" + id + "/payments"));
+@@ -66,11 +75,13 @@ public class LoanController {
+     }
+ 
+     /** Oldest first. */
++    @Operation(summary = "All payments, with their status and how each was split")
+     @GetMapping("/{id}/payments")
+     public List<LoanPaymentResponse> payments(@PathVariable UUID id) {
+         return payments.list(id).stream().map(LoanPaymentResponse::from).toList();
+     }
+ 
++    @Operation(summary = "Get the amount that closes the loan")
+     @PostMapping("/{id}/payoff-quotes")
+     @ResponseStatus(HttpStatus.CREATED)
+     public PayoffQuoteResponse quote(@PathVariable UUID id, @Valid @RequestBody PayoffQuoteRequest request) {
+diff --git a/services/loan-service/src/main/java/com/gopi/payments/loan/api/OpenApiConfig.java b/services/loan-service/src/main/java/com/gopi/payments/loan/api/OpenApiConfig.java
+new file mode 100644
+index 0000000..d32ab09
+--- /dev/null
++++ b/services/loan-service/src/main/java/com/gopi/payments/loan/api/OpenApiConfig.java
+@@ -0,0 +1,25 @@
++package com.gopi.payments.loan.api;
++
++import io.swagger.v3.oas.models.OpenAPI;
++import io.swagger.v3.oas.models.info.Info;
++import org.springframework.context.annotation.Bean;
++import org.springframework.context.annotation.Configuration;
++
++/** Title and introduction of the Swagger page. The endpoints come from the controllers. */
++@Configuration(proxyBeanMethods = false)
++class OpenApiConfig {
++
++    @Bean
++    OpenAPI openApi() {
++        return new OpenAPI().info(new Info().title("loan-service").version("1").description("""
++                Instalment loans, repaid through payment-api.
++
++                1. Create two accounts and a deposit in ledger-service: http://localhost:8083/swagger-ui.html
++                2. Create a loan with the two account ids.
++                3. Pay an instalment. The answer is PENDING. The list of payments shows how it went.
++                4. Get a payoff quote, and pay it with its quoteId to close the loan.
++
++                Payments need all services and the fraud-detection app. Without fraud-detection they fail on purpose.
++                """));
++    }
++}
+diff --git a/services/loan-service/src/main/resources/application.properties b/services/loan-service/src/main/resources/application.properties
+index 59090d7..cd8e5e8 100644
+--- a/services/loan-service/src/main/resources/application.properties
++++ b/services/loan-service/src/main/resources/application.properties
+@@ -4,6 +4,16 @@
+ server.port=8084
+ spring.application.name=loan-service
+ 
++# ===============================
++# Swagger UI (/swagger-ui.html)
++# ===============================
++# There is no authentication, so set SWAGGER_ENABLED=false anywhere other people can reach the service.
++springdoc.api-docs.enabled=${SWAGGER_ENABLED:true}
++springdoc.swagger-ui.enabled=${SWAGGER_ENABLED:true}
++springdoc.swagger-ui.try-it-out-enabled=true
++# Otherwise every endpoint would list every error of ApiExceptionHandler, also those it can't return.
++springdoc.override-with-generic-response=false
++
+ # ===============================
+ # Database (PostgreSQL via infra/docker-compose.yml, host port 5434, database "loans")
+ # Flyway owns the schema (src/main/resources/db/migration).
+diff --git a/services/loan-service/src/test/java/com/gopi/payments/loan/OpenApiTest.java b/services/loan-service/src/test/java/com/gopi/payments/loan/OpenApiTest.java
+new file mode 100644
+index 0000000..5c2219f
+--- /dev/null
++++ b/services/loan-service/src/test/java/com/gopi/payments/loan/OpenApiTest.java
+@@ -0,0 +1,20 @@
++package com.gopi.payments.loan;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++import org.junit.jupiter.api.Test;
++import org.springframework.http.HttpStatus;
++import tools.jackson.databind.JsonNode;
++
++class OpenApiTest extends LoanTestSupport {
++
++    @Test
++    void swaggerPageAndDescriptionAreServed() {
++        Reply docs = get("/v3/api-docs");
++        assertThat(docs.status()).as(docs.body()).isEqualTo(HttpStatus.OK);
++        JsonNode paths = json(docs).get("paths");
++        assertThat(paths.has("/loans/{id}/payments")).isTrue();
++        assertThat(paths.has("/loans/{id}/payoff-quotes")).isTrue();
++        assertThat(get("/swagger-ui/index.html").status()).isEqualTo(HttpStatus.OK);
++    }
++}
+diff --git a/services/payment-api/pom.xml b/services/payment-api/pom.xml
+index 03ebd23..63c37dd 100644
+--- a/services/payment-api/pom.xml
++++ b/services/payment-api/pom.xml
+@@ -34,6 +34,12 @@
+             <groupId>org.springframework.boot</groupId>
+             <artifactId>spring-boot-starter-validation</artifactId>
+         </dependency>
++        <!-- Swagger UI at /swagger-ui.html, the API description at /v3/api-docs -->
++        <dependency>
++            <groupId>org.springdoc</groupId>
++            <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
++            <version>${springdoc.version}</version>
++        </dependency>
+ 
+         <!-- Boot 4: flyway-core alone is no longer auto-configured; the starter brings spring-boot-flyway -->
+         <dependency>
+diff --git a/services/payment-api/src/main/java/com/gopi/payments/payment_api/api/CreatePaymentRequest.java b/services/payment-api/src/main/java/com/gopi/payments/payment_api/api/CreatePaymentRequest.java
+index d596f21..6db515b 100644
+--- a/services/payment-api/src/main/java/com/gopi/payments/payment_api/api/CreatePaymentRequest.java
++++ b/services/payment-api/src/main/java/com/gopi/payments/payment_api/api/CreatePaymentRequest.java
+@@ -1,5 +1,6 @@
+ package com.gopi.payments.payment_api.api;
+ 
++import io.swagger.v3.oas.annotations.media.Schema;
+ import jakarta.validation.constraints.DecimalMax;
+ import jakarta.validation.constraints.DecimalMin;
+ import jakarta.validation.constraints.Digits;
+@@ -18,6 +19,20 @@ import java.util.UUID;
+  * card/merchant fields use the names and types of fraud-detection's {@code TransactionRequest}, which item 5 passes
+  * them to unchanged. {@code timestamp} keeps its offset end to end.
+  */
++@Schema(example = """
++        {
++          "payerAccountId": "<id of a CUSTOMER account>",
++          "merchantAccountId": "<id of a MERCHANT account>",
++          "amount": 10.50,
++          "currency": "USD",
++          "cardId": "card-1",
++          "merchant": "Corner Coffee",
++          "merchantCategory": "RESTAURANT",
++          "city": "Austin",
++          "latitude": 30.2672,
++          "longitude": -97.7431,
++          "timestamp": "2026-03-14T13:15:00-05:00"
++        }""")
+ public record CreatePaymentRequest(
+         @NotNull UUID payerAccountId,
+         @NotNull UUID merchantAccountId,
+diff --git a/services/payment-api/src/main/java/com/gopi/payments/payment_api/api/OpenApiConfig.java b/services/payment-api/src/main/java/com/gopi/payments/payment_api/api/OpenApiConfig.java
+new file mode 100644
+index 0000000..a920f3b
+--- /dev/null
++++ b/services/payment-api/src/main/java/com/gopi/payments/payment_api/api/OpenApiConfig.java
+@@ -0,0 +1,21 @@
++package com.gopi.payments.payment_api.api;
++
++import io.swagger.v3.oas.models.OpenAPI;
++import io.swagger.v3.oas.models.info.Info;
++import org.springframework.context.annotation.Bean;
++import org.springframework.context.annotation.Configuration;
++
++/** Title and introduction of the Swagger page. The endpoints come from the controllers. */
++@Configuration(proxyBeanMethods = false)
++class OpenApiConfig {
++
++    @Bean
++    OpenAPI openApi() {
++        return new OpenAPI().info(new Info().title("payment-api").version("1").description("""
++                Card payments between two ledger accounts.
++
++                Create the accounts in ledger-service first: http://localhost:8083/swagger-ui.html
++                A new payment is CREATED. Read it again a moment later to see the outcome.
++                """));
++    }
++}
+diff --git a/services/payment-api/src/main/java/com/gopi/payments/payment_api/api/PaymentController.java b/services/payment-api/src/main/java/com/gopi/payments/payment_api/api/PaymentController.java
+index 32eb6ce..92acee1 100644
+--- a/services/payment-api/src/main/java/com/gopi/payments/payment_api/api/PaymentController.java
++++ b/services/payment-api/src/main/java/com/gopi/payments/payment_api/api/PaymentController.java
+@@ -3,6 +3,8 @@ package com.gopi.payments.payment_api.api;
+ import com.gopi.payments.payment_api.service.PaymentResult;
+ import com.gopi.payments.payment_api.service.PaymentReviewService;
+ import com.gopi.payments.payment_api.service.PaymentService;
++import io.swagger.v3.oas.annotations.Operation;
++import io.swagger.v3.oas.annotations.Parameter;
+ import jakarta.validation.Valid;
+ import org.springframework.http.MediaType;
+ import org.springframework.http.ResponseEntity;
+@@ -31,9 +33,13 @@ public class PaymentController {
+     }
+ 
+     /** 201 with the body as stored for the key, so a replay is byte for byte the first response. */
++    @Operation(summary = "Create a payment")
+     @PostMapping
+-    public ResponseEntity<String> create(@RequestHeader(IDEMPOTENCY_KEY) String idempotencyKey,
+-                                         @Valid @RequestBody CreatePaymentRequest request) {
++    public ResponseEntity<String> create(
++            @Parameter(description = "Any text, new for each payment. The same one again returns the first payment",
++                    example = "payment-1")
++            @RequestHeader(IDEMPOTENCY_KEY) String idempotencyKey,
++            @Valid @RequestBody CreatePaymentRequest request) {
+         PaymentResult result = paymentService.create(idempotencyKey, request);
+         ResponseEntity.BodyBuilder response = ResponseEntity.status(result.httpStatus())
+                 .location(URI.create("/payments/" + result.paymentId()))
+@@ -44,6 +50,7 @@ public class PaymentController {
+         return response.body(result.body());
+     }
+ 
++    @Operation(summary = "Status, fraud decision and reason of a failure")
+     @GetMapping("/{id}")
+     public PaymentResponse get(@PathVariable UUID id) {
+         return PaymentResponse.from(paymentService.get(id), objectMapper);
+@@ -53,6 +60,7 @@ public class PaymentController {
+      * 202: the review is recorded and handed to the saga; the payment stays PENDING_REVIEW until the saga reports
+      * COMPLETED (approve) or FAILED (reject). 409 when the payment isn't waiting for a review.
+      */
++    @Operation(summary = "Approve or reject a payment in review")
+     @PostMapping("/{id}/review")
+     public ResponseEntity<Void> review(@PathVariable UUID id, @Valid @RequestBody ReviewRequest request) {
+         reviewService.review(id, request.approve());
+diff --git a/services/payment-api/src/main/java/com/gopi/payments/payment_api/api/ReviewRequest.java b/services/payment-api/src/main/java/com/gopi/payments/payment_api/api/ReviewRequest.java
+index d1b9e7a..6204b45 100644
+--- a/services/payment-api/src/main/java/com/gopi/payments/payment_api/api/ReviewRequest.java
++++ b/services/payment-api/src/main/java/com/gopi/payments/payment_api/api/ReviewRequest.java
+@@ -1,9 +1,12 @@
+ package com.gopi.payments.payment_api.api;
+ 
++import io.swagger.v3.oas.annotations.media.Schema;
+ import jakarta.validation.constraints.NotNull;
+ import jakarta.validation.constraints.Pattern;
+ 
+ /** {@code POST /payments/{id}/review}: {@code approve} captures the held money, {@code reject} releases it. */
++@Schema(example = """
++        {"decision": "approve"}""")
+ public record ReviewRequest(@NotNull @Pattern(regexp = "approve|reject") String decision) {
+ 
+     public boolean approve() {
+diff --git a/services/payment-api/src/main/resources/application.properties b/services/payment-api/src/main/resources/application.properties
+index 4bffb83..a508d9e 100644
+--- a/services/payment-api/src/main/resources/application.properties
++++ b/services/payment-api/src/main/resources/application.properties
+@@ -4,6 +4,17 @@
+ server.port=8081
+ spring.application.name=payment-api
+ 
++# ===============================
++# Swagger UI (/swagger-ui.html)
++# ===============================
++# There is no authentication, so set SWAGGER_ENABLED=false anywhere other people can reach the service.
++springdoc.api-docs.enabled=${SWAGGER_ENABLED:true}
++springdoc.swagger-ui.enabled=${SWAGGER_ENABLED:true}
++springdoc.swagger-ui.try-it-out-enabled=true
++# Otherwise every endpoint would list every error of ApiExceptionHandler, also those it can't return.
++springdoc.override-with-generic-response=false
++springdoc.paths-to-exclude=/internal/**
++
+ # ===============================
+ # Database (PostgreSQL via infra/docker-compose.yml, host port 5434)
+ # ===============================
+diff --git a/services/payment-api/src/test/java/com/gopi/payments/payment_api/OpenApiTest.java b/services/payment-api/src/test/java/com/gopi/payments/payment_api/OpenApiTest.java
+new file mode 100644
+index 0000000..5dd17ab
+--- /dev/null
++++ b/services/payment-api/src/test/java/com/gopi/payments/payment_api/OpenApiTest.java
+@@ -0,0 +1,31 @@
++package com.gopi.payments.payment_api;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++import org.junit.jupiter.api.Test;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.test.context.SpringBootTest;
++import org.springframework.boot.test.web.server.LocalServerPort;
++import org.springframework.context.annotation.Import;
++import org.springframework.http.HttpStatus;
++import tools.jackson.databind.JsonNode;
++import tools.jackson.databind.ObjectMapper;
++
++@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
++@Import({PostgresTestcontainer.class, KafkaTestcontainer.class})
++class OpenApiTest {
++
++    @LocalServerPort int port;
++    @Autowired ObjectMapper objectMapper;
++
++    @Test
++    void swaggerPageAndDescriptionAreServedWithoutInternalEndpoints() {
++        PaymentApi api = new PaymentApi(port, objectMapper);
++        PaymentApi.Reply docs = api.get("/v3/api-docs");
++        assertThat(docs.status()).as(docs.body()).isEqualTo(HttpStatus.OK);
++        JsonNode paths = docs.json(objectMapper).get("paths");
++        assertThat(paths.has("/payments")).isTrue();
++        assertThat(paths.has("/internal/reconciliation/payments")).isFalse();
++        assertThat(api.get("/swagger-ui/index.html").status()).isEqualTo(HttpStatus.OK);
++    }
++}

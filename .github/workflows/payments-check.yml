@@ -1,0 +1,44 @@
+name: Payments check
+on: {push: {branches: [payments-check]}}
+permissions: {contents: read}
+jobs:
+  platform:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env: {COMPOSE_FILE: infra/pqc/compose.yml, PQGATE_REF: "${{ github.sha }}"}
+    steps:
+      - uses: actions/checkout@v5
+        with: {path: tool}
+      - uses: actions/checkout@v5
+        with: {repository: PerumallaSG2/event-driven-payment-platform, path: pay}
+      - run: |
+          shopt -s dotglob; git -C pay apply ../tool/.github/check/pqc.patch; mv pay/* .; rm -rf pay
+      - run: docker compose up -d --build --wait --wait-timeout 300
+      - run: |
+          docker compose ps --format '{{.Service}} {{.Ports}}' | tee ports.txt
+          test "$(grep -- '->' ports.txt | cut -d' ' -f1 | sort -u)" = load-balancer
+          docker compose run --rm -T kafka sh -c 'java -version' 2>&1 | tail -3
+      - run: docker compose run --rm -T check
+      - if: always()
+        run: infra/pqc/load-test.sh
+      - if: always()
+        run: infra/pqc/renew.sh && docker compose run --rm -T check
+      - if: failure()
+        run: docker compose ps -a; docker compose logs --no-color --tail 120
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy: {fail-fast: false, matrix: {java: ['21', '25']}}
+    steps:
+      - uses: actions/checkout@v5
+        with: {path: tool}
+      - uses: actions/checkout@v5
+        with: {repository: PerumallaSG2/event-driven-payment-platform, path: pay}
+      - uses: actions/setup-java@v5
+        with: {distribution: temurin, java-version: "${{ matrix.java }}"}
+      - working-directory: pay
+        run: |
+          git apply ../tool/.github/check/pqc.patch
+          git apply ../tool/.github/check/swagger.patch
+          ./mvnw -B -ntp test 2>&1 | tee out.txt | grep -E "Tests run:.*Time|ERROR|BUILD|FAIL" ; grep -q "BUILD SUCCESS" out.txt
+          ! grep -lE 'skipped="[1-9]' services/*/target/surefire-reports/TEST-*.xml
