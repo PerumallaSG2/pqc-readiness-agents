@@ -9,6 +9,32 @@ index 0000000..e503bee
 +web
 +docs
 +**/target
+diff --git a/.github/dependabot.yml b/.github/dependabot.yml
+new file mode 100644
+index 0000000..bd5b2ac
+--- /dev/null
++++ b/.github/dependabot.yml
+@@ -0,0 +1,20 @@
++version: 2
++updates:
++  - package-ecosystem: maven
++    directory: /
++    schedule: {interval: weekly}
++    groups: {spring: {patterns: ["*"]}}
++  - package-ecosystem: docker-compose
++    directories: [/infra, /infra/pqc]
++    schedule: {interval: weekly}
++  - package-ecosystem: docker
++    directory: /infra/pqc
++    schedule: {interval: weekly}
++  - package-ecosystem: npm
++    directory: /web
++    schedule: {interval: monthly}
++    groups: {web: {patterns: ["*"]}}
++  - package-ecosystem: github-actions
++    directory: /
++    schedule: {interval: monthly}
++    groups: {actions: {patterns: ["*"]}}
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
 index 7ebb3e3..dcae49a 100644
 --- a/.github/workflows/ci.yml
@@ -93,6 +119,149 @@ index 0000000..39ef1b6
 +      - name: Logs
 +        if: failure()
 +        run: docker compose ps -a; docker compose logs --no-color --tail 150
+diff --git a/README.md b/README.md
+index a3998d7..1d78f10 100644
+--- a/README.md
++++ b/README.md
+@@ -28,6 +28,21 @@ through the same payment flow, as an ordinary client of payment-api.
+ - **Loan repayments on top:** amortization schedule, daily interest, late fees and payoff quotes, with a loan credited
+   only when its payment has really moved the money ([how it works](docs/loan-service.md))
+ 
++## Quantum-safe setup
++
++`infra/pqc` runs the same platform with TLS 1.3 and the hybrid key exchange X25519MLKEM768 on **every** connection: client,
++gateway, services, Kafka and PostgreSQL. Traffic recorded there stays closed even if a quantum computer breaks today's
++key exchange. Older clients are refused.
++
++```bash
++docker compose -f infra/pqc/compose.yml up -d --build --wait
++docker compose -f infra/pqc/compose.yml run --rm check
++```
++
++CI makes real handshakes with every port, moves money through the gateway, and replaces both gateways under load without a
++failed request. [How it works, results and limits](docs/pqc.md). The weak spots were found with
++[pqc-readiness-agents](https://github.com/PerumallaSG2/pqc-readiness-agents).
++
+ ## Architecture
+ 
+ ```mermaid
+@@ -251,7 +266,8 @@ curl -s -X POST localhost:8084/loans/$LOAN/payoff-quotes -H 'Content-Type: appli
+   the cheapest one.
+ - **Reconciliation covers payments, not loans.** It doesn't yet compare loan-service's completed payments with
+   payment-api's.
+-- **Scope:** one currency per payment (no FX), no refunds or partial captures, no authentication or TLS, one
++- **Scope:** one currency per payment (no FX), no refunds or partial captures, no authentication, TLS only in the
++  [quantum-safe setup](docs/pqc.md), one
+   Kafka broker and one Postgres in dev, and no metrics endpoint (actuator was left out to keep dependencies small).
+ 
+ ## Future work
+@@ -271,6 +287,7 @@ services/payment-processor   saga orchestrator, fraud client, stuck-saga sweep
+ services/ledger-service      accounts, postings, holds, reconciliation
+ services/loan-service        loans: schedule, interest, late fees, repayments, payoff quotes
+ services/e2e-tests           fault-injection tests (real processes, real infra)
++infra/pqc                    the quantum-safe setup: Compose file, certificates, checks
+ infra/docker-compose.yml     Postgres 16, Kafka 3.9 (KRaft), kafka-ui
+ web                          the browser demo (React, TypeScript)
+ ```
+diff --git a/docs/pqc.md b/docs/pqc.md
+new file mode 100644
+index 0000000..ffa93e3
+--- /dev/null
++++ b/docs/pqc.md
+@@ -0,0 +1,93 @@
++# The quantum-safe setup
++
++Someone who records encrypted traffic today can open it once a quantum computer breaks the key exchange that protected
++it. `infra/pqc` runs the whole platform so that such a recording stays closed: every network connection uses TLS 1.3 with
++the hybrid key exchange **X25519MLKEM768**, and anything older is refused.
++
++```bash
++docker compose -f infra/pqc/compose.yml up -d --build --wait      # needs only Docker, with about 4 GB of memory
++docker compose -f infra/pqc/compose.yml run --rm check            # 60 checks, then real payments
++docker compose -f infra/pqc/compose.yml down                      # add -v to delete the data and certificates
++```
++
++It uses ports 8481, 8483 and 8484, so it can run next to the normal setup.
++
++```mermaid
++flowchart LR
++    client([Client]) == "TLS" ==> lb["load balancer<br/>passes bytes, holds no key"]
++    lb ==> ga["gateway a"] & gb["gateway b"]
++    subgraph inside["network without a way in or out"]
++        ga & gb == "mutual TLS" ==> apis["payment-api, ledger-service,<br/>loan-service"]
++        apis <== "mutual TLS" ==> proc["payment-processor"]
++        apis & proc <== "mutual TLS" ==> kafka[("Kafka")]
++        apis & proc == "TLS + password" ==> pg[("PostgreSQL")]
++        proc == "mutual TLS" ==> fraud["fraud check (stub)"]
++    end
++```
++
++Every thick arrow is X25519MLKEM768.
++
++## What had to change
++
++| Connection | What was in the way | What does it now |
++|---|---|---|
++| Client to the platform | No TLS at all | Two copies of [pqgate](https://github.com/PerumallaSG2/pqc-readiness-agents/tree/main/gateway), a small Go gateway. It also hides `/internal/` and `/holds/` from outside. |
++| Calls to and between services | Java 21 has no hybrid key exchange | The containers run Java 25 (from update 25.0.5), still compiled for Java 21 |
++| The services' own ports | Tomcat has its own list of key exchanges and ignores `jdk.tls.namedGroups`, so X25519 alone still got in | `QuantumSafeTls` in each service sets Tomcat's list. The check below found this. |
++| Kafka | Its image comes with an older Java | The same image with Java 25, and only clients with a certificate |
++| PostgreSQL | Version 16 can't be told to use a hybrid group | Version 18 with `ssl_groups`, and `hostssl` only |
++
++Each caller proves who it is with a certificate from the platform's own CA. Passwords and keys are made on the first start
++and stay in Docker volumes. None is in the repository.
++
++## How it is checked
++
++`check.sh` runs inside the network and trusts no configuration file. For each of the ten ports it makes four handshakes:
++the hybrid one must work, and X25519, P-256 and TLS 1.2 must be refused. It also tries plain HTTP, callers without a
++certificate, and PostgreSQL without TLS. Then it makes a card payment and a loan repayment through the gateway, and the
++reconciliation has to be CLEAN.
++
++[GitHub Actions](../.github/workflows/pqc.yml) does that on every change, and once a week because base images move.
++
++**Replacing the gateways under load.** `load-test.sh` sends about 65 requests per second for 90 seconds, some on a new
++connection each time. Meanwhile it renews the public certificate and replaces both gateways, one after the other. One
++failed request fails the test. A run on a GitHub runner on December 27, 2026:
++
++| Requests | Failed | Payment (p95) | Lookup (p95) | Hybrid handshake (p95) |
++|---:|---:|---:|---:|---:|
++| 5,855 | 0 | 24 ms | 9 ms | 4 ms |
++
++Everything ran on one machine, so these times contain no real network.
++
++## Running it
++
++| Task | How |
++|---|---|
++| Public certificate | Valid for 30 days, renewed by itself in the last 10. The gateways pick it up without a restart. |
++| Certificates inside | Valid for 90 days. `infra/pqc/renew.sh` replaces them and restarts the services one by one, with a short interruption. |
++| New gateway version, or back to the old one | `infra/pqc/rollout.sh <commit>` |
++| Let other machines in | `LISTEN_ADDRESS=0.0.0.0 PUBLIC_NAMES=DNS:pay.example.com` before `up`. Read the limits first. |
++| Swagger UI | `SWAGGER_ENABLED=true` before `up`, then https://localhost:8481/swagger-ui.html |
++| Undo all of it | Use the normal setup from the README. It is unchanged, but listens on this machine only. |
++
++**Calling it yourself.** The client needs X25519MLKEM768 too. Current browsers have it. The `curl` that comes with macOS
++may not, and is then refused, which is the point. This one works everywhere:
++
++```bash
++docker compose -f infra/pqc/compose.yml run --rm check \
++  curl -s --cacert /certs/ca.crt https://load-balancer:8481/payments/00000000-0000-0000-0000-000000000000
++```
++
++A browser warns about the certificate, because it comes from the platform's own CA.
++
++## What this is not
++
++- **There is no login.** TLS protects the traffic, not the API: whoever can reach the ports can create accounts and
++  payments. That's why they are open to this machine only by default.
++- **Certificates are classical (ECDSA P-256).** Forging one takes a quantum computer at the moment of the connection, so
++  recordings stay closed. ML-DSA certificates are the next step, once Java and the public CAs support them.
++- **One machine, one Kafka broker, one PostgreSQL, one load balancer.** Only the gateway runs twice.
++- **The cryptography is not a certified (FIPS 140-3) build**, and nobody from outside has audited this.
++- **fraud-detection is a stub here** that approves everything. The real one speaks plain HTTP, so it needs a gateway of its
++  own in front.
++- **Only traffic is covered.** Data on disk and in backups is not encrypted.
 diff --git a/infra/docker-compose.yml b/infra/docker-compose.yml
 index 68f03d8..e8ba823 100644
 --- a/infra/docker-compose.yml
@@ -426,7 +595,7 @@ index 0000000..5f2e315
 +exit $failed
 diff --git a/infra/pqc/compose.yml b/infra/pqc/compose.yml
 new file mode 100644
-index 0000000..a64e5ce
+index 0000000..7513edb
 --- /dev/null
 +++ b/infra/pqc/compose.yml
 @@ -0,0 +1,263 @@
@@ -446,7 +615,7 @@ index 0000000..a64e5ce
 +
 +x-gateway: &gateway
 +  build:
-+    context: https://github.com/PerumallaSG2/pqc-readiness-agents.git#${PQGATE_REF:-v0.2.0}:gateway
++    context: https://github.com/PerumallaSG2/pqc-readiness-agents.git#${PQGATE_REF:-ed5a8059dd99cdce7a357df0a8fa112798384e04}:gateway
 +  image: payments-pqc/gateway
 +  restart: unless-stopped
 +  networks: [internal, edge]
@@ -976,13 +1145,13 @@ index 0000000..52a0451
 +done
 diff --git a/infra/pqc/rollout.sh b/infra/pqc/rollout.sh
 new file mode 100755
-index 0000000..ba6c471
+index 0000000..4f50094
 --- /dev/null
 +++ b/infra/pqc/rollout.sh
 @@ -0,0 +1,12 @@
 +#!/usr/bin/env bash
 +# Replaces the gateways one at a time, for a new gateway version or a changed gateway.json. The other one keeps serving.
-+#   infra/pqc/rollout.sh [version]      for example v0.2.0; going back is the same command with the old version
++#   infra/pqc/rollout.sh [commit]   a commit of pqc-readiness-agents; going back is the same command with the old one
 +set -euo pipefail
 +cd "$(dirname "$0")"
 +export COMPOSE_FILE=$PWD/compose.yml
