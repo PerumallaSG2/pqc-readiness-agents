@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v5
         with: {repository: PerumallaSG2/event-driven-payment-platform, path: pay}
       - run: |
-          shopt -s dotglob; git -C pay apply ../tool/.github/check/pqc.patch; mv pay/* .; rm -rf pay
+          shopt -s dotglob; git -C pay apply ../tool/.github/check/swagger.patch ../tool/.github/check/pqc.patch; mv pay/* .; rm -rf pay
       - run: docker compose up -d --build --wait --wait-timeout 300
       - run: |
           docker compose ps --format '{{.Service}} {{.Ports}}' | tee ports.txt
@@ -38,7 +38,7 @@ jobs:
         with: {distribution: temurin, java-version: "${{ matrix.java }}"}
       - working-directory: pay
         run: |
-          git apply ../tool/.github/check/pqc.patch
           git apply ../tool/.github/check/swagger.patch
+          git apply ../tool/.github/check/pqc.patch
           ./mvnw -B -ntp test 2>&1 | tee out.txt | grep -E "Tests run:.*Time|ERROR|BUILD|FAIL" ; grep -q "BUILD SUCCESS" out.txt
           ! grep -lE 'skipped="[1-9]' services/*/target/surefire-reports/TEST-*.xml

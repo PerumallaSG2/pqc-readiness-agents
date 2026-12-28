@@ -134,10 +134,10 @@ index 68f03d8..e8ba823 100644
        KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
 diff --git a/infra/pqc/application-pqc.properties b/infra/pqc/application-pqc.properties
 new file mode 100644
-index 0000000..70b8acd
+index 0000000..b316ccd
 --- /dev/null
 +++ b/infra/pqc/application-pqc.properties
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,23 @@
 +# On top of each service's own application.properties, in the containers only.
 +spring.config.import=configtree:/certs/secrets/
 +
@@ -159,6 +159,8 @@ index 0000000..70b8acd
 +spring.datasource.hikari.data-source-properties.sslmode=verify-full
 +spring.datasource.hikari.data-source-properties.sslrootcert=/certs/ca.crt
 +spring.jpa.show-sql=false
++springdoc.api-docs.enabled=${SWAGGER_ENABLED:false}
++springdoc.swagger-ui.enabled=${SWAGGER_ENABLED:false}
 diff --git a/infra/pqc/certs.sh b/infra/pqc/certs.sh
 new file mode 100755
 index 0000000..c62c9d7
@@ -300,7 +302,7 @@ index 0000000..c62c9d7
 +esac
 diff --git a/infra/pqc/check.sh b/infra/pqc/check.sh
 new file mode 100755
-index 0000000..4c6e051
+index 0000000..5f2e315
 --- /dev/null
 +++ b/infra/pqc/check.sh
 @@ -0,0 +1,118 @@
@@ -320,7 +322,7 @@ index 0000000..4c6e051
 +  target=$1
 +  shift
 +  timeout 10 openssl s_client -connect "$target" -CAfile $C/ca.crt -verify_return_error "$@" < /dev/null 2>&1 |
-+    sed -n 's/^Negotiated TLS1.3 group: //p; s/^Peer Temp Key: \([^,]*\).*/\1/p; s/^New, TLSv1.2.*/TLS 1.2/p' | sort -u | tr '\n' ' '
++    sed -n 's/^Negotiated TLS1.3 group: //p; s/^Peer Temp Key: \([^,]*\).*/\1/p; s/^New, TLSv1.2.*/TLS 1.2/p' | grep -v NULL | sort -u | tr '\n' ' '
 +}
 +
 +# port <host:port> <what it is> [s_client options...]
@@ -424,10 +426,10 @@ index 0000000..4c6e051
 +exit $failed
 diff --git a/infra/pqc/compose.yml b/infra/pqc/compose.yml
 new file mode 100644
-index 0000000..d8ff12d
+index 0000000..a64e5ce
 --- /dev/null
 +++ b/infra/pqc/compose.yml
-@@ -0,0 +1,258 @@
+@@ -0,0 +1,263 @@
 +# The whole platform with quantum-safe TLS on every network connection. See docs/pqc.md.
 +#   docker compose -f infra/pqc/compose.yml up -d --build --wait
 +# Only the load balancer has ports on this machine. Everything else is on a network without a way in or out.
@@ -578,7 +580,7 @@ index 0000000..d8ff12d
 +      dockerfile: infra/pqc/service.Dockerfile
 +      args: {SERVICE: payment-api, PORT: 8081}
 +    image: payments-pqc/payment-api
-+    environment: {DB_HOST: postgres, DB_PORT: 5432}
++    environment: {DB_HOST: postgres, DB_PORT: 5432, SWAGGER_ENABLED: "${SWAGGER_ENABLED:-false}"}
 +    volumes: [certs-payment-api:/certs:ro]
 +
 +  payment-processor:
@@ -587,7 +589,7 @@ index 0000000..d8ff12d
 +      <<: *build
 +      args: {SERVICE: payment-processor, PORT: 8082}
 +    image: payments-pqc/payment-processor
-+    environment: {DB_HOST: postgres, DB_PORT: 5432, FRAUD_URL: "https://fraud:8080"}
++    environment: {DB_HOST: postgres, DB_PORT: 5432, SWAGGER_ENABLED: "${SWAGGER_ENABLED:-false}", FRAUD_URL: "https://fraud:8080"}
 +    volumes: [certs-payment-processor:/certs:ro]
 +
 +  ledger-service:
@@ -599,6 +601,7 @@ index 0000000..d8ff12d
 +    environment:
 +      DB_HOST: postgres
 +      DB_PORT: 5432
++      SWAGGER_ENABLED: ${SWAGGER_ENABLED:-false}
 +      PAYMENT_API_URL: https://payment-api:8081
 +      PROCESSOR_URL: https://payment-processor:8082
 +    volumes: [certs-ledger-service:/certs:ro]
@@ -609,7 +612,7 @@ index 0000000..d8ff12d
 +      <<: *build
 +      args: {SERVICE: loan-service, PORT: 8084}
 +    image: payments-pqc/loan-service
-+    environment: {DB_HOST: postgres, DB_PORT: 5432, PAYMENT_API_URL: "https://payment-api:8081"}
++    environment: {DB_HOST: postgres, DB_PORT: 5432, SWAGGER_ENABLED: "${SWAGGER_ENABLED:-false}", PAYMENT_API_URL: "https://payment-api:8081"}
 +    volumes: [certs-loan-service:/certs:ro]
 +
 +  # Stands in for the separate fraud-detection project and approves everything
@@ -638,7 +641,11 @@ index 0000000..d8ff12d
 +    image: haproxy:3.2-alpine
 +    restart: unless-stopped
 +    networks: [edge]
-+    ports: ["8481:8481", "8483:8483", "8484:8484"]
++    # Nobody has to log in, so the ports open for other machines only if you say so: LISTEN_ADDRESS=0.0.0.0
++    ports:
++      - ${LISTEN_ADDRESS:-127.0.0.1}:8481:8481
++      - ${LISTEN_ADDRESS:-127.0.0.1}:8483:8483
++      - ${LISTEN_ADDRESS:-127.0.0.1}:8484:8484
 +    volumes: [./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro]
 +    healthcheck:
 +      test: [CMD, nc, -z, 127.0.0.1, "8481"]
@@ -837,15 +844,16 @@ index 0000000..3ae6e4e
 +USER appuser
 diff --git a/infra/pqc/load-test.sh b/infra/pqc/load-test.sh
 new file mode 100755
-index 0000000..ed1b95f
+index 0000000..cc67083
 --- /dev/null
 +++ b/infra/pqc/load-test.sh
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,18 @@
 +#!/usr/bin/env bash
 +# Steady traffic for 90 seconds. Meanwhile both gateways are replaced and the public certificate is renewed.
 +# Passes only if not a single request fails.
 +set -euo pipefail
 +cd "$(dirname "$0")"
++export COMPOSE_FILE=$PWD/compose.yml
 +serial() { docker compose run --rm -T check sh -c 'openssl s_client -connect load-balancer:8481 < /dev/null 2>/dev/null | openssl x509 -noout -serial'; }
 +before=$(serial)
 +docker compose run --rm -T load &
@@ -950,15 +958,16 @@ index 0000000..405788a
 +hostssl  all  all  all  scram-sha-256
 diff --git a/infra/pqc/renew.sh b/infra/pqc/renew.sh
 new file mode 100755
-index 0000000..13bc488
+index 0000000..52a0451
 --- /dev/null
 +++ b/infra/pqc/renew.sh
-@@ -0,0 +1,11 @@
+@@ -0,0 +1,12 @@
 +#!/usr/bin/env bash
 +# New certificates for the connections inside the platform. They last 90 days. The public certificate renews by itself.
 +# Kafka and the services restart one after the other, so requests fail for a short time: run it in a quiet hour.
 +set -euo pipefail
 +cd "$(dirname "$0")"
++export COMPOSE_FILE=$PWD/compose.yml
 +docker compose exec -T certs /scripts/certs.sh renew internal
 +docker compose exec -T postgres psql -qU app -d payments -c 'select pg_reload_conf()' > /dev/null
 +for service in kafka fraud payment-api payment-processor ledger-service loan-service; do
@@ -967,15 +976,16 @@ index 0000000..13bc488
 +done
 diff --git a/infra/pqc/rollout.sh b/infra/pqc/rollout.sh
 new file mode 100755
-index 0000000..86aaacc
+index 0000000..ba6c471
 --- /dev/null
 +++ b/infra/pqc/rollout.sh
-@@ -0,0 +1,11 @@
+@@ -0,0 +1,12 @@
 +#!/usr/bin/env bash
 +# Replaces the gateways one at a time, for a new gateway version or a changed gateway.json. The other one keeps serving.
 +#   infra/pqc/rollout.sh [version]      for example v0.2.0; going back is the same command with the old version
 +set -euo pipefail
 +cd "$(dirname "$0")"
++export COMPOSE_FILE=$PWD/compose.yml
 +[ $# -gt 0 ] && export PQGATE_REF=$1
 +docker compose build gateway-a
 +for gateway in gateway-a gateway-b; do
@@ -1015,8 +1025,44 @@ index 0000000..38fe711
 +# OpenSSL 3.5, which can do X25519MLKEM768. Used to issue certificates and to check the running platform.
 +FROM alpine:3.23
 +RUN apk add --no-cache openssl curl jq postgresql18-client
+diff --git a/services/ledger-service/src/main/java/com/gopi/payments/ledger/QuantumSafeTls.java b/services/ledger-service/src/main/java/com/gopi/payments/ledger/QuantumSafeTls.java
+new file mode 100644
+index 0000000..076dace
+--- /dev/null
++++ b/services/ledger-service/src/main/java/com/gopi/payments/ledger/QuantumSafeTls.java
+@@ -0,0 +1,30 @@
++package com.gopi.payments.ledger;
++
++import org.apache.tomcat.util.net.SSLHostConfig;
++import org.springframework.boot.tomcat.ConfigurableTomcatWebServerFactory;
++import org.springframework.boot.web.server.WebServerFactoryCustomizer;
++import org.springframework.context.annotation.Bean;
++import org.springframework.context.annotation.Configuration;
++import org.springframework.context.annotation.Profile;
++
++/**
++ * Lets callers in only with the hybrid key exchange X25519MLKEM768. The JVM option {@code jdk.tls.namedGroups} covers
++ * every other connection, but Tomcat has a list of its own that also allows the classical groups.
++ */
++@Configuration(proxyBeanMethods = false)
++@Profile("pqc")
++class QuantumSafeTls {
++
++    @Bean
++    WebServerFactoryCustomizer<ConfigurableTomcatWebServerFactory> hybridKeyExchangeOnly() {
++        return factory -> factory.addConnectorCustomizers(connector -> {
++            SSLHostConfig[] hosts = connector.findSslHostConfigs();
++            if (hosts.length == 0) {
++                throw new IllegalStateException("The pqc profile needs TLS: set server.ssl.bundle");
++            }
++            for (SSLHostConfig host : hosts) {
++                host.setGroups("X25519MLKEM768");
++            }
++        });
++    }
++}
 diff --git a/services/ledger-service/src/main/resources/application.properties b/services/ledger-service/src/main/resources/application.properties
-index 3c4c684..62c87ca 100644
+index f444c64..6644413 100644
 --- a/services/ledger-service/src/main/resources/application.properties
 +++ b/services/ledger-service/src/main/resources/application.properties
 @@ -2,6 +2,8 @@
@@ -1028,8 +1074,44 @@ index 3c4c684..62c87ca 100644
  spring.application.name=ledger-service
  
  # ===============================
+diff --git a/services/loan-service/src/main/java/com/gopi/payments/loan/QuantumSafeTls.java b/services/loan-service/src/main/java/com/gopi/payments/loan/QuantumSafeTls.java
+new file mode 100644
+index 0000000..ce3b900
+--- /dev/null
++++ b/services/loan-service/src/main/java/com/gopi/payments/loan/QuantumSafeTls.java
+@@ -0,0 +1,30 @@
++package com.gopi.payments.loan;
++
++import org.apache.tomcat.util.net.SSLHostConfig;
++import org.springframework.boot.tomcat.ConfigurableTomcatWebServerFactory;
++import org.springframework.boot.web.server.WebServerFactoryCustomizer;
++import org.springframework.context.annotation.Bean;
++import org.springframework.context.annotation.Configuration;
++import org.springframework.context.annotation.Profile;
++
++/**
++ * Lets callers in only with the hybrid key exchange X25519MLKEM768. The JVM option {@code jdk.tls.namedGroups} covers
++ * every other connection, but Tomcat has a list of its own that also allows the classical groups.
++ */
++@Configuration(proxyBeanMethods = false)
++@Profile("pqc")
++class QuantumSafeTls {
++
++    @Bean
++    WebServerFactoryCustomizer<ConfigurableTomcatWebServerFactory> hybridKeyExchangeOnly() {
++        return factory -> factory.addConnectorCustomizers(connector -> {
++            SSLHostConfig[] hosts = connector.findSslHostConfigs();
++            if (hosts.length == 0) {
++                throw new IllegalStateException("The pqc profile needs TLS: set server.ssl.bundle");
++            }
++            for (SSLHostConfig host : hosts) {
++                host.setGroups("X25519MLKEM768");
++            }
++        });
++    }
++}
 diff --git a/services/loan-service/src/main/resources/application.properties b/services/loan-service/src/main/resources/application.properties
-index 59090d7..a8c5862 100644
+index cd8e5e8..77c4e5f 100644
 --- a/services/loan-service/src/main/resources/application.properties
 +++ b/services/loan-service/src/main/resources/application.properties
 @@ -2,6 +2,8 @@
@@ -1041,8 +1123,44 @@ index 59090d7..a8c5862 100644
  spring.application.name=loan-service
  
  # ===============================
+diff --git a/services/payment-api/src/main/java/com/gopi/payments/payment_api/QuantumSafeTls.java b/services/payment-api/src/main/java/com/gopi/payments/payment_api/QuantumSafeTls.java
+new file mode 100644
+index 0000000..33b49a3
+--- /dev/null
++++ b/services/payment-api/src/main/java/com/gopi/payments/payment_api/QuantumSafeTls.java
+@@ -0,0 +1,30 @@
++package com.gopi.payments.payment_api;
++
++import org.apache.tomcat.util.net.SSLHostConfig;
++import org.springframework.boot.tomcat.ConfigurableTomcatWebServerFactory;
++import org.springframework.boot.web.server.WebServerFactoryCustomizer;
++import org.springframework.context.annotation.Bean;
++import org.springframework.context.annotation.Configuration;
++import org.springframework.context.annotation.Profile;
++
++/**
++ * Lets callers in only with the hybrid key exchange X25519MLKEM768. The JVM option {@code jdk.tls.namedGroups} covers
++ * every other connection, but Tomcat has a list of its own that also allows the classical groups.
++ */
++@Configuration(proxyBeanMethods = false)
++@Profile("pqc")
++class QuantumSafeTls {
++
++    @Bean
++    WebServerFactoryCustomizer<ConfigurableTomcatWebServerFactory> hybridKeyExchangeOnly() {
++        return factory -> factory.addConnectorCustomizers(connector -> {
++            SSLHostConfig[] hosts = connector.findSslHostConfigs();
++            if (hosts.length == 0) {
++                throw new IllegalStateException("The pqc profile needs TLS: set server.ssl.bundle");
++            }
++            for (SSLHostConfig host : hosts) {
++                host.setGroups("X25519MLKEM768");
++            }
++        });
++    }
++}
 diff --git a/services/payment-api/src/main/resources/application.properties b/services/payment-api/src/main/resources/application.properties
-index 4bffb83..6330e51 100644
+index a508d9e..75037e9 100644
 --- a/services/payment-api/src/main/resources/application.properties
 +++ b/services/payment-api/src/main/resources/application.properties
 @@ -2,6 +2,8 @@
@@ -1054,6 +1172,42 @@ index 4bffb83..6330e51 100644
  spring.application.name=payment-api
  
  # ===============================
+diff --git a/services/payment-processor/src/main/java/com/gopi/payments/processor/QuantumSafeTls.java b/services/payment-processor/src/main/java/com/gopi/payments/processor/QuantumSafeTls.java
+new file mode 100644
+index 0000000..6b04047
+--- /dev/null
++++ b/services/payment-processor/src/main/java/com/gopi/payments/processor/QuantumSafeTls.java
+@@ -0,0 +1,30 @@
++package com.gopi.payments.processor;
++
++import org.apache.tomcat.util.net.SSLHostConfig;
++import org.springframework.boot.tomcat.ConfigurableTomcatWebServerFactory;
++import org.springframework.boot.web.server.WebServerFactoryCustomizer;
++import org.springframework.context.annotation.Bean;
++import org.springframework.context.annotation.Configuration;
++import org.springframework.context.annotation.Profile;
++
++/**
++ * Lets callers in only with the hybrid key exchange X25519MLKEM768. The JVM option {@code jdk.tls.namedGroups} covers
++ * every other connection, but Tomcat has a list of its own that also allows the classical groups.
++ */
++@Configuration(proxyBeanMethods = false)
++@Profile("pqc")
++class QuantumSafeTls {
++
++    @Bean
++    WebServerFactoryCustomizer<ConfigurableTomcatWebServerFactory> hybridKeyExchangeOnly() {
++        return factory -> factory.addConnectorCustomizers(connector -> {
++            SSLHostConfig[] hosts = connector.findSslHostConfigs();
++            if (hosts.length == 0) {
++                throw new IllegalStateException("The pqc profile needs TLS: set server.ssl.bundle");
++            }
++            for (SSLHostConfig host : hosts) {
++                host.setGroups("X25519MLKEM768");
++            }
++        });
++    }
++}
 diff --git a/services/payment-processor/src/main/resources/application.properties b/services/payment-processor/src/main/resources/application.properties
 index 9594e14..0cfc77c 100644
 --- a/services/payment-processor/src/main/resources/application.properties
