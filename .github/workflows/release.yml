@@ -46,5 +46,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" ../dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
-            --notes "Check a download with: gh attestation verify pqgate-linux-amd64 --repo $GITHUB_REPOSITORY"
+          # The release already exists if the tag was made with GitHub's "Create release" button
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
+              --notes "Check a download with: gh attestation verify pqgate-linux-amd64 --repo $GITHUB_REPOSITORY"
+          gh release upload "$GITHUB_REF_NAME" ../dist/* --repo "$GITHUB_REPOSITORY" --clobber
