@@ -5,7 +5,7 @@ jobs:
   platform:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env: {COMPOSE_FILE: infra/pqc/compose.yml, PQGATE_REF: "${{ github.sha }}"}
+    env: {COMPOSE_FILE: infra/pqc/compose.yml}
     steps:
       - uses: actions/checkout@v5
         with: {path: tool}

@@ -120,7 +120,7 @@ index 0000000..39ef1b6
 +        if: failure()
 +        run: docker compose ps -a; docker compose logs --no-color --tail 150
 diff --git a/README.md b/README.md
-index a3998d7..1d78f10 100644
+index a3998d7..b26370e 100644
 --- a/README.md
 +++ b/README.md
 @@ -28,6 +28,21 @@ through the same payment flow, as an ordinary client of payment-api.
@@ -145,16 +145,18 @@ index a3998d7..1d78f10 100644
  ## Architecture
  
  ```mermaid
-@@ -251,7 +266,8 @@ curl -s -X POST localhost:8084/loans/$LOAN/payoff-quotes -H 'Content-Type: appli
+@@ -251,8 +266,9 @@ curl -s -X POST localhost:8084/loans/$LOAN/payoff-quotes -H 'Content-Type: appli
    the cheapest one.
  - **Reconciliation covers payments, not loans.** It doesn't yet compare loan-service's completed payments with
    payment-api's.
 -- **Scope:** one currency per payment (no FX), no refunds or partial captures, no authentication or TLS, one
+-  Kafka broker and one Postgres in dev, and no metrics endpoint (actuator was left out to keep dependencies small).
 +- **Scope:** one currency per payment (no FX), no refunds or partial captures, no authentication, TLS only in the
-+  [quantum-safe setup](docs/pqc.md), one
-   Kafka broker and one Postgres in dev, and no metrics endpoint (actuator was left out to keep dependencies small).
++  [quantum-safe setup](docs/pqc.md), one Kafka broker and one Postgres in dev, and no metrics endpoint (actuator was left
++  out to keep dependencies small).
  
  ## Future work
+ 
 @@ -271,6 +287,7 @@ services/payment-processor   saga orchestrator, fraud client, stuck-saga sweep
  services/ledger-service      accounts, postings, holds, reconciliation
  services/loan-service        loans: schedule, interest, late fees, repayments, payoff quotes
@@ -165,7 +167,7 @@ index a3998d7..1d78f10 100644
  ```
 diff --git a/docs/pqc.md b/docs/pqc.md
 new file mode 100644
-index 0000000..ffa93e3
+index 0000000..f0d7e3b
 --- /dev/null
 +++ b/docs/pqc.md
 @@ -0,0 +1,93 @@
@@ -177,7 +179,7 @@ index 0000000..ffa93e3
 +
 +```bash
 +docker compose -f infra/pqc/compose.yml up -d --build --wait      # needs only Docker, with about 4 GB of memory
-+docker compose -f infra/pqc/compose.yml run --rm check            # 60 checks, then real payments
++docker compose -f infra/pqc/compose.yml run --rm check            # every connection, then real payments
 +docker compose -f infra/pqc/compose.yml down                      # add -v to delete the data and certificates
 +```
 +
