@@ -48,7 +48,7 @@ Kafka, PostgreSQL and the Java upgrade still need a person. The plan lists the e
 
 ## Try it
 
-Needs Python 3.11+, Go 1.27+ and openssl. Everything runs locally and is free.
+Needs Python 3.11+, Go 1.27.5+ and openssl. Everything runs locally and is free.
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
